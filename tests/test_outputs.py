@@ -41,6 +41,38 @@ def test_syslog_udp():
     assert json.loads(parts[7])["event_id"] == "e1"
 
 
+def test_syslog_udp_resolves_once_and_backs_off(monkeypatch):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.settimeout(2)
+    real = socket.getaddrinfo
+    calls = []
+
+    def counting(*args, **kwargs):
+        calls.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", counting)
+    sink = SyslogSink("127.0.0.1", srv.getsockname()[1], "udp")
+    for _ in range(3):
+        sink.write({"event_id": "e1"})
+    sink.close()
+    assert srv.recv(65535).startswith(b"<134>1 ") and calls == ["127.0.0.1"]
+    srv.close()
+
+    def fail(*args, **kwargs):
+        calls.append(args[0])
+        raise socket.gaierror("name not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
+    calls.clear()
+    bad = SyslogSink("siem.invalid", 514, "udp")
+    for _ in range(3):
+        with pytest.raises(OSError):
+            bad.write({"event_id": "e1"})
+    assert calls == ["siem.invalid"]
+
+
 def test_syslog_tcp_octet_counting():
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))

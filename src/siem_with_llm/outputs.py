@@ -77,7 +77,8 @@ class SyslogSink:
         self._hostname = _hostname()
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
-        self._retry_at = 0.0  # monotonic time before which a failed TCP connection is not retried
+        self._addr: tuple = ()
+        self._retry_at = 0.0  # monotonic time before which a failed target is not retried
 
     def _message(self, record: dict) -> bytes:
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -87,15 +88,17 @@ class SyslogSink:
     def write(self, record: dict) -> None:
         msg = self._message(record)
         with self._lock:
-            if self.protocol == "udp":
-                if self._sock is None:
-                    self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                self._sock.sendto(msg, (self.host, self.port))
-                return
             if self._sock is None and time.monotonic() < self._retry_at:
-                # Waiting for a connect timeout on every alert while the target is down stalls the worker.
-                raise ConnectionError(f"{self.name}: waiting to retry after a failed connection")
+                # Resolving or connecting again for every alert while the target is down stalls the worker.
+                raise ConnectionError(f"{self.name}: waiting to retry after a failure")
             try:
+                if self.protocol == "udp":
+                    if self._sock is None:
+                        family, _, _, _, self._addr = socket.getaddrinfo(
+                            self.host, self.port, type=socket.SOCK_DGRAM)[0]
+                        self._sock = socket.socket(family, socket.SOCK_DGRAM)
+                    self._sock.sendto(msg, self._addr)
+                    return
                 if self._sock is None:
                     self._sock = socket.create_connection((self.host, self.port), timeout=CONNECT_TIMEOUT_S)
                 self._sock.sendall(f"{len(msg)} ".encode("ascii") + msg)
