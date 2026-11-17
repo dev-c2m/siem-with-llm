@@ -1,4 +1,4 @@
-"""판정 엔진: 보강 → 프롬프트 → 질문들을 병렬로 LLM에 보냄 → 정책."""
+"""Judge: enrich -> prompt -> ask the questions in parallel -> policy."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ class Judge:
     def __init__(self, pack: QuestionPack, backend: LLMBackend, enricher: Enricher, policy: PolicyConfig,
                  concurrency: int = 4, rng: random.Random | None = None):
         if concurrency < 1:
-            raise ValueError("concurrency는 1 이상이어야 함")
+            raise ValueError("concurrency must be at least 1")
         self.pack = pack
         self.backend = backend
         self.enricher = enricher
@@ -31,13 +31,12 @@ class Judge:
         start = time.perf_counter()
         try:
             r = self.backend.probe(messages)
-        except Exception as e:  # noqa: BLE001 - 백엔드 버그가 있어도 판정 불가로 처리하고 계속
+        except Exception as e:  # noqa: BLE001 - a backend bug becomes an unusable answer, not a crash
             r = ProbeResult(p_yes=None, coverage=0.0, latency_ms=0.0, error=f"{type(e).__name__}: {e}")
         return r, start, time.perf_counter()
 
     def judge(self, alerts: Sequence[Alert],
               mode_for: Callable[[Alert], str] = lambda a: "observe") -> list[Judgment]:
-        # 보강은 입력 순서대로 (출발지별 알림 수를 세기 때문)
         enriched = [(a, self.enricher.enrich(a)) for a in alerts]
         with ThreadPoolExecutor(max_workers=self.concurrency) as ex:
             futures = [

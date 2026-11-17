@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "siem-with-llm"
 version = "0.0.1"
-description = "SIEM 이벤트를 로컬 LLM으로 빠르게 정탐/오탐 판단하는 도구"
+description = "Fast true/false positive triage of SIEM alerts with a local LLM"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"

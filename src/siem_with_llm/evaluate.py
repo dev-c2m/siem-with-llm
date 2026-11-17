@@ -1,4 +1,4 @@
-"""정답 라벨과 비교해 정확도, 정탐 누락, 지연 시간을 잰다."""
+"""Accuracy, missed true positives and latency against labeled data."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 
 from .models import Judgment
 
-ESCALATED = frozenset({"uncertain", "blocked_partner_suspect"})  # 사람이 보는 판정
+ESCALATED = frozenset({"uncertain", "blocked_partner_suspect"})  # verdicts handed to a human
 
 
 @dataclass
@@ -30,7 +30,7 @@ class EvalReport:
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
-    """nearest-rank 백분위."""
+    """Nearest-rank percentile."""
     if not values:
         return 0.0
     s = sorted(values)
@@ -47,7 +47,7 @@ def _group(label: str) -> str:
 
 
 def is_missed_tp(verdict: str, label: str) -> bool:
-    """정탐을 놓친 판정인가: 공격을 오탐으로, 성공한 공격을 실패로 본 경우."""
+    """An attack judged fp, or a successful attack judged tp_failed."""
     return (verdict == "fp" and label.startswith("tp_")) or (label == "tp_success" and verdict == "tp_failed")
 
 

@@ -1,8 +1,8 @@
-"""알림을 LLM 프롬프트 텍스트로 바꾼다.
+"""Renders an alert as LLM prompt text.
 
-SIEM이 만든 값(룰, 레벨 등)은 <alert> 블록에, 공격자가 마음대로 넣을 수 있는 값(URL, User-Agent 등)은
-<untrusted_attacker_controlled> 블록에만 넣는다. 공격자 값은 JSON 문자열로 이스케이프하고 `</`를 막아
-줄바꿈이나 닫는 태그로 블록을 빠져나가지 못하게 한다.
+SIEM-produced values (rule, level, ...) go in the <alert> block. Values an attacker controls (URL,
+User-Agent, ...) go only in the <untrusted_attacker_controlled> block, JSON-escaped and with `</`
+neutralized, so a newline or closing tag cannot break out of the block.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ def _trusted(alert: Alert, name: str) -> str:
     v = getattr(alert, name)
     if v is None:
         return UNKNOWN
-    # SIEM 값이라도 이벤트 내용이 섞일 수 있으니 줄바꿈과 닫는 태그를 막는다 (프롬프트 구조 보호)
+    # SIEM values can still embed event content, so keep them on one line and without closing tags.
     return " ".join(str(v).split()).replace("</", "<\\/")
 
 
@@ -57,7 +57,8 @@ def render_alert(alert: Alert, enr: Enrichment) -> str:
 
 
 def build_messages(pack: QuestionPack, alert_text: str, question: Question) -> list[dict]:
-    # 순서: [고정 지시문][알림][질문] → 같은 알림에 질문을 여러 번 해도 앞부분을 캐시로 재사용할 수 있다
+    # Fixed instructions, then the alert, then the question: asking several questions about the
+    # same alert reuses the cached prefix.
     return [
         {"role": "system", "content": pack.system_prompt},
         {"role": "user", "content": f"{alert_text}\n\nQuestion: {question.text}"},

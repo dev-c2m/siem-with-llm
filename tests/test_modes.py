@@ -21,7 +21,7 @@ def test_default_and_pinned_modes(tmp_path):
     assert m.mode_for("generic", "1") == "observe"
     assert m.set_mode("generic", "1", "prioritize", "analyst1", T0) == "observe"
     assert m.mode_for("generic", "1") == "prioritize"
-    with pytest.raises(ModeError, match="고정"):
+    with pytest.raises(ModeError, match="pinned"):
         m.set_mode("generic", "9", "prioritize", "analyst1", T0, force=True, reason="x")
     with pytest.raises(ModeError):
         m.set_mode("generic", "1", "bogus", "analyst1", T0)
@@ -31,7 +31,7 @@ def test_auto_close_requires_criteria(tmp_path):
     s = Store(tmp_path / "s.db")
     m = RuleModes(s, SMALL)
     labeled(s, 9, "fp", "fp")
-    with pytest.raises(ModeError, match="표본 9/10"):
+    with pytest.raises(ModeError, match="samples 9/10"):
         m.set_mode("generic", "1", "auto_close", "analyst1", T0)
     labeled(s, 1, "fp", "fp", start=9)
     st = m.stats("generic", "1")
@@ -46,12 +46,12 @@ def test_missed_tp_blocks_and_force_needs_reason(tmp_path):
     labeled(s, 10, "fp", "fp")
     labeled(s, 1, "fp", "tp_failed")
     st = m.stats("generic", "1")
-    assert st.missed_tp == 1 and not st.eligible_auto_close and any("정탐 누락" in r for r in st.reasons)
+    assert st.missed_tp == 1 and not st.eligible_auto_close and any("missed true positives" in r for r in st.reasons)
     with pytest.raises(ModeError, match="reason"):
         m.set_mode("generic", "1", "auto_close", "analyst1", T0, force=True)
-    m.set_mode("generic", "1", "auto_close", "analyst1", T0, force=True, reason="파일럿")
+    m.set_mode("generic", "1", "auto_close", "analyst1", T0, force=True, reason="pilot")
     last = s.list_audit(1)[0]
-    assert last["action"] == "set_mode" and last["detail"]["forced"] is True and last["detail"]["reason"] == "파일럿"
+    assert last["action"] == "set_mode" and last["detail"]["forced"] is True and last["detail"]["reason"] == "pilot"
 
 
 def test_stats_definitions(tmp_path):

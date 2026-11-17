@@ -4,22 +4,22 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
-# 모델 파일
+# Model files
 *.gguf
 
-# 상태 DB
+# State DB
 *.db
 *.sqlite
 *.sqlite3
 
-# 비밀값
+# Secrets
 .env
 
-# 측정 결과, 판정 출력, 실제 로그
+# Reports, judgment output, real logs
 reports/
 output/
 data/real/
 
-# 개발 전용 (사용자에게 필요 없는 것): 개발 메모, 프로토타입, 개발 도구, AI 작업 규칙
+# Local development files
 local/
 CLAUDE.md

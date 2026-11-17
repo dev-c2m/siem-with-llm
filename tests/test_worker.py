@@ -72,7 +72,7 @@ def test_process_judges_and_outputs(tmp_path):
 
 def test_stale_and_unmappable_are_unjudged(tmp_path):
     def never(msgs):
-        raise AssertionError("LLM을 부르면 안 됨")
+        raise AssertionError("the LLM must not be called")
 
     sink = ListSink()
     store, _, c, w = make(tmp_path, never, [sink])
@@ -145,7 +145,7 @@ def test_record_mode_is_the_mode_policy_used(tmp_path):
     sink = ListSink()
     store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))
     first = iter(["auto_close"])
-    modes.mode_for = lambda source, rule_id: next(first, "observe")  # 판정 도중 강등된 상황
+    modes.mode_for = lambda source, rule_id: next(first, "observe")  # demoted while the batch was being judged
     put(store, "e1")
     w.process_once()
     assert (sink.records[0]["mode"], sink.records[0]["ai_action"]) == ("auto_close", "auto_close")

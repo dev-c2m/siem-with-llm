@@ -39,7 +39,7 @@ def test_remote_bind_requires_key(tmp_path):
     p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
                  "service: {host: 0.0.0.0}\n", encoding="utf-8")
     svc = load_config(p, env={}).service
-    with pytest.raises(ConfigError, match="API 키"):
+    with pytest.raises(ConfigError, match="API key"):
         check_bind_security(svc, env={})
     check_bind_security(svc, env={"SIEM_WITH_LLM_INGEST_KEY": "k" * 24})
     check_bind_security(load_config(ROOT / "config.example.yaml", env={}).service, env={})

@@ -1,7 +1,7 @@
-"""큐 워커: 수신 큐에서 이벤트를 꺼내 판정하고, 저장하고, 출력으로 내보낸다.
+"""Queue worker: takes events from the ingest queue, judges, saves and emits them.
 
-큐가 밀렸을 때는 최신 알림을 먼저 판정한다. 받은 지 max_age_s가 지난 알림은 LLM에 보내지 않고
-바로 unjudged로 기록한다 (오래된 알림에 늦게 판정을 붙이는 것보다 최신 알림이 관제에 중요하다).
+When the queue backs up, the newest alerts are judged first. Alerts older than max_age_s are recorded
+as unjudged without the LLM: a late verdict on an old alert matters less to the SOC than a fresh one.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from .store import JudgmentRecord, QueuedEvent, Store
 
 log = logging.getLogger(__name__)
 
-STALE_SWEEP = 1000  # 한 번에 unjudged로 넘기는 오래된 이벤트 최대 수 (LLM을 안 쓰므로 많이 처리)
+STALE_SWEEP = 1000  # stale events marked unjudged per pass; cheap because no LLM call
 
 
 def _utcnow() -> datetime:
@@ -48,15 +48,15 @@ class Worker:
         for sink in self.sinks:
             try:
                 sink.write(out)
-            except Exception as e:  # noqa: BLE001 - 출력 하나가 실패해도 다른 출력과 판정은 지킨다
+            except Exception as e:  # noqa: BLE001 - one failing sink must not lose the others or the judgment
                 self.counters.add("output_errors")
-                log.warning("출력 실패: sink=%s source=%s event_id=%s (%s)",
+                log.warning("output failed: sink=%s source=%s event_id=%s (%s)",
                             sink.name, rec.source, rec.event_id, type(e).__name__)
 
     def _save(self, rec: JudgmentRecord, q: QueuedEvent, in_flight: set[int]) -> None:
         self.store.save_judgment(rec)
         in_flight.discard(q.row_id)
-        # 피드백이 판정보다 먼저 와 있었으면, 여기서 정탐 누락을 확인해 강등한다
+        # Feedback may have arrived before the judgment; check for a missed true positive now.
         label = self.store.feedback_label(rec.source, rec.event_id)
         if label and is_missed_tp(rec.verdict, label):
             self.modes.auto_demote(rec.source, rec.rule_id, self.now(),
@@ -81,7 +81,7 @@ class Worker:
                 self._unjudged(q, now, in_flight)
             self._judge_batch(batch, now, in_flight)
         except BaseException:
-            self.store.release(sorted(in_flight))  # 저장 못 한 이벤트는 대기열로 되돌려 다시 처리
+            self.store.release(sorted(in_flight))  # unsaved events go back to the queue
             raise
         return len(stale) + len(batch)
 
@@ -94,11 +94,11 @@ class Worker:
                 continue
             try:
                 alert = normalize(q.raw, mapping)
-            except Exception as e:  # noqa: BLE001 - 매핑할 수 없는 이벤트는 판정하지 않고 넘긴다
-                log.warning("매핑 실패: source=%s event_id=%s (%s)", q.source, q.event_id, type(e).__name__)
+            except Exception as e:  # noqa: BLE001 - unmappable events are recorded as unjudged
+                log.warning("mapping failed: source=%s event_id=%s (%s)", q.source, q.event_id, type(e).__name__)
                 self._unjudged(q, now, in_flight)
                 continue
-            # 모드는 한 번만 읽는다: 정책이 쓴 모드와 기록되는 모드가 항상 같도록
+            # Read the mode once so the policy and the saved record always agree on it.
             todo.append((q, alert, self.modes.mode_for(q.source, alert.rule_id)))
         if not todo:
             return
@@ -121,8 +121,8 @@ class Worker:
         while not stop.is_set():
             try:
                 n = self.process_once()
-            except Exception:  # noqa: BLE001 - 워커는 죽지 않고 잠시 쉬었다가 계속
-                log.exception("워커 처리 중 오류")
+            except Exception:  # noqa: BLE001 - keep the worker alive
+                log.exception("worker error")
                 stop.wait(1.0)
                 continue
             if n == 0:

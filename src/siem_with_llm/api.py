@@ -1,6 +1,6 @@
-"""수신 API: 이벤트 받기, 피드백, 판정 조회, 지표.
+"""Ingest API: events, feedback, judgment lookup and metrics.
 
-요청 처리(ServiceApp.handle)는 HTTP 서버와 분리해 두어 소켓 없이도 테스트할 수 있다.
+ServiceApp.handle is independent of the HTTP server so it can be tested without sockets.
 """
 
 from __future__ import annotations
@@ -42,16 +42,16 @@ class _BadRequest(Exception):
 
 
 def _parse_body(body: bytes) -> list:
-    """본문은 JSON 객체 하나 또는 목록. 항상 목록으로 돌려준다."""
+    """A JSON object or a list of them, always returned as a list."""
     try:
         data = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError) as e:
-        raise _BadRequest(f"JSON이 아님: {type(e).__name__}") from e
+        raise _BadRequest(f"not JSON: {type(e).__name__}") from e
     if isinstance(data, dict):
         return [data]
     if isinstance(data, list):
         return data
-    raise _BadRequest("본문은 JSON 객체 또는 목록이어야 함")
+    raise _BadRequest("body must be a JSON object or a list")
 
 
 class ServiceApp:
@@ -66,8 +66,6 @@ class ServiceApp:
         self.max_body_bytes = max_body_bytes
         self.max_queue = max_queue
         self.now = now
-
-    # ---- 공통 ----
 
     def _authorized(self, headers: dict[str, str]) -> bool:
         if not self.api_key:
@@ -85,8 +83,8 @@ class ServiceApp:
             return self._handle(method.upper(), path, {k.lower(): v for k, v in headers.items()}, body)
         except _BadRequest as e:
             return _json(400, {"error": str(e)})
-        except Exception:  # noqa: BLE001 - 어떤 오류도 서버를 멈추지 않는다
-            log.exception("요청 처리 중 오류: %s %s", method, path.split("?", 1)[0])
+        except Exception:  # noqa: BLE001 - no error may stop the server
+            log.exception("request failed: %s %s", method, path.split("?", 1)[0])
             return _json(500, {"error": "internal error"})
 
     def _handle(self, method: str, path: str, headers: dict[str, str], body: bytes) -> Response:
@@ -117,8 +115,6 @@ class ServiceApp:
             return 200, PROM, render_prometheus(self.counters, self.store.pending_count()).encode("utf-8")
         return _json(404, {"error": "not found"})
 
-    # ---- 이벤트 수신 ----
-
     def _events(self, source: str, body: bytes) -> Response:
         mapping = self.mappings.get(source)
         if mapping is None:
@@ -132,7 +128,7 @@ class ServiceApp:
         received_at = self.now()
         for i, raw in enumerate(items):
             if not isinstance(raw, dict):
-                rejected.append({"index": i, "error": "JSON 객체가 아님"})
+                rejected.append({"index": i, "error": "not a JSON object"})
                 continue
             try:
                 alert = normalize(raw, mapping)
@@ -143,7 +139,7 @@ class ServiceApp:
                 alert.event_id.encode("utf-8")
                 alert.rule_id.encode("utf-8")
             except UnicodeEncodeError:
-                rejected.append({"index": i, "error": "event_id 또는 rule_id에 잘못된 유니코드(짝 없는 서로게이트)"})
+                rejected.append({"index": i, "error": "invalid unicode (lone surrogate) in event_id or rule_id"})
                 continue
             if self.store.enqueue(source, alert.event_id, alert.rule_id, raw, received_at):
                 accepted += 1
@@ -155,21 +151,19 @@ class ServiceApp:
         out = {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
         return _json(400 if items and len(rejected) == len(items) else 202, out)
 
-    # ---- 피드백 ----
-
     def _feedback(self, body: bytes) -> Response:
         items = _parse_body(body)
         checked: list[tuple[str, str, str, str | None]] = []
         for i, it in enumerate(items):
             if not isinstance(it, dict):
-                return _json(400, {"error": "JSON 객체가 아님", "index": i})
+                return _json(400, {"error": "not a JSON object", "index": i})
             source, event_id, label, analyst = it.get("source"), it.get("event_id"), it.get("label"), it.get("analyst")
             if not isinstance(source, str) or not source or not isinstance(event_id, str) or not event_id:
-                return _json(400, {"error": "source와 event_id는 비어 있지 않은 문자열이어야 함", "index": i})
+                return _json(400, {"error": "source and event_id must be non-empty strings", "index": i})
             if label not in LABELS:
-                return _json(400, {"error": f"label은 {', '.join(LABELS)} 중 하나", "index": i})
+                return _json(400, {"error": f"label must be one of: {', '.join(LABELS)}", "index": i})
             if analyst is not None and not isinstance(analyst, str):
-                return _json(400, {"error": "analyst는 문자열이어야 함", "index": i})
+                return _json(400, {"error": "analyst must be a string", "index": i})
             checked.append((source, event_id, label, analyst))
 
         now = self.now()
@@ -187,7 +181,7 @@ class ServiceApp:
 def make_http_server(app: ServiceApp, host: str, port: int) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = 30  # 느리게 보내는 클라이언트가 스레드를 오래 잡지 못하게
+        timeout = 30  # a slow client cannot hold a thread for long
 
         def _serve(self) -> None:
             length_header = self.headers.get("Content-Length")
@@ -196,10 +190,10 @@ def make_http_server(app: ServiceApp, host: str, port: int) -> ThreadingHTTPServ
                 if length < 0:
                     raise ValueError
             except ValueError:
-                self._send(*_json(400, {"error": "Content-Length가 잘못됨"}), close=True)
+                self._send(*_json(400, {"error": "invalid Content-Length"}), close=True)
                 return
             if length > app.max_body_bytes:
-                self._send(*_json(413, {"error": "body too large"}), close=True)  # 본문은 읽지 않는다
+                self._send(*_json(413, {"error": "body too large"}), close=True)  # the body is never read
                 return
             body = self.rfile.read(length) if length else b""
             self._send(*app.handle(self.command, self.path, dict(self.headers.items()), body))
@@ -216,7 +210,7 @@ def make_http_server(app: ServiceApp, host: str, port: int) -> ThreadingHTTPServ
 
         do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _serve
 
-        def log_message(self, format, *args):  # noqa: A002 - 요청 로그는 남기지 않는다
+        def log_message(self, format, *args):  # noqa: A002 - no request log
             pass
 
     srv = ThreadingHTTPServer((host, port), Handler)

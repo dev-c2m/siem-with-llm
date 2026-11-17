@@ -1,4 +1,4 @@
-"""판정 결과 출력: JSONL 파일, syslog(RFC 5424, UDP 또는 TCP)."""
+"""Judgment outputs: JSONL file and syslog (RFC 5424 over UDP or TCP)."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def output_record(rec: JudgmentRecord) -> dict:
 class OutputSink(Protocol):
     name: str
 
-    def write(self, record: dict) -> None: ...  # 실패하면 예외
+    def write(self, record: dict) -> None: ...  # raises on failure
 
     def close(self) -> None: ...
 
@@ -71,13 +71,13 @@ def _hostname() -> str:
 class SyslogSink:
     def __init__(self, host: str, port: int = 514, protocol: str = "udp", app_name: str = "siem-with-llm"):
         if protocol not in ("udp", "tcp"):
-            raise ValueError(f"syslog protocol은 udp 또는 tcp: {protocol!r}")
+            raise ValueError(f"syslog protocol must be udp or tcp: {protocol!r}")
         self.host, self.port, self.protocol, self.app_name = host, int(port), protocol, app_name
         self.name = f"syslog:{host}:{self.port}/{protocol}"
         self._hostname = _hostname()
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
-        self._retry_at = 0.0  # TCP 연결 실패 뒤 이 시각(monotonic)까지는 다시 연결하지 않는다
+        self._retry_at = 0.0  # monotonic time before which a failed TCP connection is not retried
 
     def _message(self, record: dict) -> bytes:
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -93,8 +93,8 @@ class SyslogSink:
                 self._sock.sendto(msg, (self.host, self.port))
                 return
             if self._sock is None and time.monotonic() < self._retry_at:
-                # 대상이 꺼져 있을 때 알림마다 연결 대기 시간을 쓰면 워커 전체가 느려진다
-                raise ConnectionError(f"{self.name}: 연결 실패 후 재시도 대기 중")
+                # Waiting for a connect timeout on every alert while the target is down stalls the worker.
+                raise ConnectionError(f"{self.name}: waiting to retry after a failed connection")
             try:
                 if self._sock is None:
                     self._sock = socket.create_connection((self.host, self.port), timeout=CONNECT_TIMEOUT_S)
@@ -125,5 +125,5 @@ def build_sinks(specs: Sequence[Mapping]) -> list[OutputSink]:
         elif kind == "syslog":
             sinks.append(SyslogSink(spec["host"], int(spec.get("port", 514)), spec.get("protocol", "udp")))
         else:
-            raise ValueError(f"모르는 output type: {kind!r} (가능: jsonl, syslog)")
+            raise ValueError(f"unknown output type: {kind!r} (expected jsonl or syslog)")
     return sinks

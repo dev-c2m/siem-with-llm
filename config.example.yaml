@@ -1,57 +1,57 @@
-# siem-with-llm 설정 예시. 복사해서 고쳐 쓴다.
-# 경로는 이 파일이 있는 폴더 기준 상대경로.
-# 비밀값(API 키)은 여기에 쓰지 않는다. api_key_env에 적은 환경변수에 넣는다.
+# Example siem-with-llm config. Copy it and edit the copy.
+# Relative paths are relative to this file's folder.
+# Never put secrets (API keys) here: set them in the environment variables named by api_key_env.
 
 llm:
-  base_url: http://127.0.0.1:8080   # 환경변수 SIEM_WITH_LLM_URL이 있으면 그 값을 쓴다
-  model: ""                          # 서버가 모델 이름을 요구할 때만
+  base_url: http://127.0.0.1:8080   # SIEM_WITH_LLM_URL, if set, overrides this
+  model: ""                          # only if the server requires a model name
   api_key_env: SIEM_WITH_LLM_API_KEY
   timeout_s: 30
-  concurrency: 4                     # 동시에 보내는 질문 수. llama-server -np 값과 맞춘다
+  concurrency: 4                     # questions sent at once; match llama-server -np
   top_logprobs: 20
 
 question_pack: question_packs/web.yaml
 mapping: mappings/generic.yaml
-partner_cidrs_file: config/partners.example.txt   # 협력사·내부 대역. 없으면 빈 값
+partner_cidrs_file: config/partners.example.txt   # partner and internal ranges; leave empty if none
 
 enrich:
-  src_window_s: 300   # 출발지별 알림 수를 세는 시간 창(초)
+  src_window_s: 300   # window (seconds) for counting alerts per source IP
 
 policy:
   t_attack: 0.5
   t_success: 0.5
   t_benign: 0.7
-  min_confidence: 0.7              # 이보다 낮으면 uncertain → 사람 확인
+  min_confidence: 0.7              # below this the verdict is uncertain (human review)
   min_coverage: 0.5
-  auto_close_min_confidence: 0.95  # auto_close 모드에서 자동 종결할 최소 신뢰도 (fp만)
-  review_sample_rate: 0.02         # 자동 종결 대상 중 사람이 다시 보는 비율
+  auto_close_min_confidence: 0.95  # minimum confidence to auto-close in auto_close mode (fp only)
+  review_sample_rate: 0.02         # share of auto-close candidates sent back to a human
   blocked_actions: [blocked, deny, drop]
 
-# ---- 판정 서비스 (siem-with-llm serve) ----
+# ---- Service (siem-with-llm serve) ----
 service:
-  host: 127.0.0.1          # 다른 장비에서 받으려면 바꾼다. 루프백이 아니면 수신 API 키가 꼭 있어야 한다
+  host: 127.0.0.1          # anything but loopback requires an ingest API key
   port: 8787
-  api_key_env: SIEM_WITH_LLM_INGEST_KEY   # 수신 API 키를 넣을 환경변수 이름
-  db_path: siem-with-llm.db               # 큐, 판정, 피드백, 모드를 담는 SQLite 파일
-  batch_size: 8            # 한 번에 꺼내 판정하는 이벤트 수
-  max_age_s: 600           # 받은 지 이보다 오래된 이벤트는 판정하지 않고 unjudged로 기록
-  max_queue: 10000         # 큐가 이만큼 차면 새 이벤트를 503으로 거절
-  max_body_bytes: 1000000  # 요청 본문 최대 크기
+  api_key_env: SIEM_WITH_LLM_INGEST_KEY   # environment variable holding the ingest API key
+  db_path: siem-with-llm.db               # SQLite file: queue, judgments, feedback, modes
+  batch_size: 8            # events judged per batch
+  max_age_s: 600           # older events are recorded as unjudged without the LLM
+  max_queue: 10000         # new events get 503 when the queue is this full
+  max_body_bytes: 1000000  # maximum request body size
 
-sources:                   # 수신 경로 /v1/events/<이름> 과 그 이벤트의 매핑 파일
+sources:                   # ingest path /v1/events/<name> and the mapping for its events
   generic: mappings/generic.yaml
 
-outputs:                   # 판정 결과를 내보낼 곳
+outputs:                   # where judgments are sent
   - type: jsonl
     path: output/judgments.jsonl
   # - type: syslog
   #   host: 127.0.0.1
   #   port: 514
-  #   protocol: udp        # udp 또는 tcp
+  #   protocol: udp        # udp or tcp
 
-promotion:                 # auto_close로 올리는 기준 (룰별 피드백 표본)
+promotion:                 # criteria for auto_close, from per-rule feedback
   min_samples: 500
   min_fp_precision: 0.99
   max_missed_tp: 0
 
-pinned_observe: []         # 항상 observe에 고정할 룰. 예: ["generic:100200"]
+pinned_observe: []         # rules that always stay in observe, e.g. ["generic:100200"]

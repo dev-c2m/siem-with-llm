@@ -34,7 +34,7 @@ def test_no_api_key_no_auth_header(llm_stub):
 
 
 def test_discover_model_name(llm_stub):
-    assert OpenAICompatBackend(llm_stub.url).discover_model_name() == "unknown"  # 404여도 죽지 않음
+    assert OpenAICompatBackend(llm_stub.url).discover_model_name() == "unknown"  # a 404 is not fatal
     llm_stub.models_body = json.dumps({"data": [{"id": "/models/qwen-test.gguf"}]}).encode()
     assert OpenAICompatBackend(llm_stub.url).discover_model_name() == "qwen-test.gguf"
     assert OpenAICompatBackend(llm_stub.url, model="m").discover_model_name() == "m"

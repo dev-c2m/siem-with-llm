@@ -1,4 +1,4 @@
-"""판정 서비스 조립: 저장소 + 워커 스레드 + 수신 API 서버."""
+"""Wires the service together: store, worker thread and ingest API server."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 
 
 def build_judge(cfg: Config, seed: int | None = None, env: MappingABC[str, str] | None = None) -> Judge:
-    """설정으로 판정 엔진을 만든다. LLM 서버에 모델 이름을 물어보지만, 답이 없어도 계속한다."""
+    """Builds the judge from the config. Asks the LLM server for its model name but works without it."""
     backend = OpenAICompatBackend(cfg.llm.base_url, model=cfg.llm.model, api_key=cfg.llm.api_key(env),
                                   timeout_s=float(cfg.llm.timeout_s), top_logprobs=int(cfg.llm.top_logprobs))
     backend.discover_model_name()
@@ -44,8 +44,8 @@ class Service:
     def __init__(self, cfg: Config, env: MappingABC[str, str] | None = None):
         svc = cfg.service
         if svc is None:
-            raise ValueError("Config.service가 없음 (load_config로 읽은 설정을 쓸 것)")
-        check_bind_security(svc, env)  # 키 없이 외부에 열지 않는다. 다른 것을 열기 전에 확인
+            raise ValueError("Config.service is missing (use a config from load_config)")
+        check_bind_security(svc, env)  # before opening anything else
         self.cfg = cfg
         mappings = {name: load_mapping(path) for name, path in cfg.sources.items()}
         judge = build_judge(cfg, env=env)
@@ -72,7 +72,7 @@ class Service:
     def start(self) -> None:
         n = self.store.reset_processing()
         if n:
-            log.info("이전 실행에서 처리 중이던 이벤트 %d건을 다시 대기열에 넣음", n)
+            log.info("requeued %d events left in processing by the previous run", n)
         svc = self.cfg.service
         self._http = make_http_server(self.app, svc.host, int(svc.port))
         worker = threading.Thread(target=self.worker.run, args=(self._stop,), name="siem-with-llm-worker",
@@ -95,8 +95,8 @@ class Service:
             try:
                 sink.close()
             except Exception:  # noqa: BLE001
-                log.warning("출력 닫기 실패: %s", sink.name)
+                log.warning("failed to close output: %s", sink.name)
         if worker_done:
             self.store.close()
         else:
-            log.warning("워커가 %.1f초 안에 끝나지 않아 저장소를 닫지 않음", timeout_s)
+            log.warning("worker did not stop within %.1fs; leaving the store open", timeout_s)

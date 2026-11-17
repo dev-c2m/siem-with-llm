@@ -1,4 +1,4 @@
-"""서비스 지표(카운터)와 Prometheus 텍스트 형식 출력."""
+"""Service counters and their Prometheus text format."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ class Counters:
     accepted: int = 0
     duplicates: int = 0
     ingest_rejected: int = 0
-    judged: dict[str, int] = field(default_factory=dict)  # verdict별
+    judged: dict[str, int] = field(default_factory=dict)  # per verdict
     unjudged: int = 0
     output_errors: int = 0
     latency_sum_ms: float = 0.0
@@ -20,7 +20,7 @@ class Counters:
 
     def add(self, name: str, n: int = 1) -> None:
         if name not in ("accepted", "duplicates", "ingest_rejected", "unjudged", "output_errors"):
-            raise ValueError(f"모르는 카운터: {name}")
+            raise ValueError(f"unknown counter: {name}")
         with self._lock:
             setattr(self, name, getattr(self, name) + n)
 

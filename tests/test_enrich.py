@@ -36,7 +36,7 @@ def test_src_alert_count_window():
     e = Enricher([], window_s=300)
     assert e.enrich(alert("1", "203.0.113.9", T0)).src_alert_count == 1
     assert e.enrich(alert("2", "203.0.113.9", T0 + timedelta(seconds=100))).src_alert_count == 2
-    # T0는 400초 전이라 빠지고, T0+100은 딱 300초 전이라 남는다
+    # T0 is 400s old and drops out; T0+100 is exactly 300s old and stays.
     assert e.enrich(alert("3", "203.0.113.9", T0 + timedelta(seconds=400))).src_alert_count == 2
     assert e.enrich(alert("4", "192.0.2.9", T0)).src_alert_count == 1
     assert e.enrich(alert("5", None, T0)).src_alert_count == 0

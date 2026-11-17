@@ -52,7 +52,7 @@ def test_service_end_to_end(tmp_path, llm_stub):
     svc2.start()
     time.sleep(0.3)
     svc2.stop()
-    assert len(llm_stub.requests) == n_requests  # 재시작해도 다시 판정하지 않음
+    assert len(llm_stub.requests) == n_requests  # not judged again after a restart
 
 
 def test_cli_modes_and_feedback(tmp_path, llm_stub, capsys):
@@ -64,11 +64,11 @@ def test_cli_modes_and_feedback(tmp_path, llm_stub, capsys):
     s.close()
     assert main(["modes", "set", "--config", str(cfgp), "generic", "1", "prioritize", "--actor", "analyst1"]) == 0
     assert main(["modes", "set", "--config", str(cfgp), "generic", "1", "auto_close", "--actor", "analyst1"]) == 2
-    assert "표본 0/2" in capsys.readouterr().err
+    assert "samples 0/2" in capsys.readouterr().err
     csvp = tmp_path / "fb.csv"
     csvp.write_text("event_id,label\ne1,fp\ne2,fp\n", encoding="utf-8")
     assert main(["feedback", "import", "--config", str(cfgp), str(csvp), "--source", "generic"]) == 0
-    assert "피드백 2건" in capsys.readouterr().out
+    assert "Imported 2 labels" in capsys.readouterr().out
     assert main(["modes", "set", "--config", str(cfgp), "generic", "1", "auto_close", "--actor", "analyst1"]) == 0
     assert main(["modes", "list", "--config", str(cfgp)]) == 0
     listing = capsys.readouterr().out
@@ -79,4 +79,4 @@ def test_cli_modes_and_feedback(tmp_path, llm_stub, capsys):
 def test_serve_refuses_remote_without_key(tmp_path, llm_stub, capsys, monkeypatch):
     monkeypatch.delenv("SIEM_WITH_LLM_INGEST_KEY", raising=False)
     assert main(["serve", "--config", str(write_cfg(tmp_path, llm_stub.url, host="0.0.0.0"))]) == 2
-    assert "API 키" in capsys.readouterr().err
+    assert "API key" in capsys.readouterr().err

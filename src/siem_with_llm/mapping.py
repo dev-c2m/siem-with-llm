@@ -1,6 +1,6 @@
-"""SIEM 원본 이벤트를 공통 Alert 형태로 바꾼다.
+"""Turns a raw SIEM event into an Alert.
 
-매핑 파일은 Alert 필드 이름 → 원본 필드 경로이고, 중첩 필드는 점으로 쓴다 (예: rule.id).
+A mapping file maps Alert field names to source field paths; nested fields use dots (e.g. rule.id).
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ MAPPABLE_FIELDS = frozenset(f.name for f in dc_fields(Alert)) - _SPECIAL
 
 
 class MappingError(ValueError):
-    """매핑 파일이 잘못됐거나, 이벤트에 꼭 필요한 값이 없을 때."""
+    """Invalid mapping file, or an event missing a required value."""
 
 
 @dataclass(frozen=True)
@@ -36,24 +36,24 @@ def load_mapping(path: Path) -> Mapping:
     try:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as e:
-        raise MappingError(f"매핑 파일을 읽을 수 없음: {path}: {e}") from e
+        raise MappingError(f"cannot read mapping file {path}: {e}") from e
     if not isinstance(data, dict):
-        raise MappingError(f"매핑 파일 형식이 잘못됨: {path}")
+        raise MappingError(f"invalid mapping file: {path}")
     for key in ("name", "source_siem", "event_id", "fields"):
         if not data.get(key):
-            raise MappingError(f"매핑 파일에 '{key}'가 없음: {path}")
+            raise MappingError(f"mapping file has no '{key}': {path}")
     fields = data["fields"]
     if not isinstance(fields, dict):
-        raise MappingError(f"'fields'는 '필드: 경로' 목록이어야 함: {path}")
+        raise MappingError(f"'fields' must map field names to paths: {path}")
     unknown = set(fields) - MAPPABLE_FIELDS
     if unknown:
-        raise MappingError(f"알 수 없는 필드: {', '.join(sorted(unknown))}")
+        raise MappingError(f"unknown fields: {', '.join(sorted(unknown))}")
     if "rule_id" not in fields:
-        raise MappingError(f"매핑 파일에 'fields.rule_id'가 없음: {path}")
+        raise MappingError(f"mapping file has no 'fields.rule_id': {path}")
     untrusted = tuple(data.get("untrusted") or ())
     unknown = set(untrusted) - MAPPABLE_FIELDS
     if unknown:
-        raise MappingError(f"'untrusted'에 알 수 없는 필드: {', '.join(sorted(unknown))}")
+        raise MappingError(f"unknown fields in 'untrusted': {', '.join(sorted(unknown))}")
     return Mapping(name=str(data["name"]), source_siem=str(data["source_siem"]),
                    event_id=str(data["event_id"]),
                    fields={str(k): str(v) for k, v in fields.items()}, untrusted=untrusted)
@@ -96,7 +96,7 @@ def _to_datetime(v: Any) -> datetime | None:
 def normalize(raw: dict, mapping: Mapping) -> Alert:
     event_id = _get(raw, mapping.event_id)
     if event_id is None:
-        raise MappingError(f"event_id 없음 (경로 '{mapping.event_id}')")
+        raise MappingError(f"no event_id (path '{mapping.event_id}')")
     values: dict[str, Any] = {}
     for name, path in mapping.fields.items():
         v = _get(raw, path)
@@ -107,6 +107,6 @@ def normalize(raw: dict, mapping: Mapping) -> Alert:
         else:
             values[name] = None if v is None else str(v)
     if values.get("rule_id") is None:
-        raise MappingError(f"rule_id 없음 (이벤트 {event_id})")
+        raise MappingError(f"no rule_id (event {event_id})")
     return Alert(event_id=str(event_id), source_siem=mapping.source_siem,
                  untrusted_fields=mapping.untrusted, raw=raw, **values)

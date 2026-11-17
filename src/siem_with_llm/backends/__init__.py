@@ -1,4 +1,4 @@
-"""LLM 서버 연결."""
+"""LLM server backends."""
 
 from .base import LLMBackend
 

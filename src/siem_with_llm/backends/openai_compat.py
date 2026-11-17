@@ -1,6 +1,6 @@
-"""OpenAI 호환 API(llama.cpp llama-server, vLLM 등)의 logprobs로 P(Yes)를 계산한다.
+"""P(Yes) from the logprobs of an OpenAI-compatible API (llama.cpp llama-server, vLLM, ...).
 
-글을 쓰게 하지 않고 첫 토큰 1개의 후보 확률만 받는다: max_tokens=1, temperature=0, logprobs.
+No text is generated: only the candidates for the first token (max_tokens=1, temperature=0, logprobs).
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import urllib.request
 
 from ..models import ProbeResult
 
-# 시스템 프록시를 거치지 않는다: 알림 내용이 사내 프록시 등으로 새지 않게 하고, 로컬 서버 연결이 꼬이지 않게
+# Bypass system proxies: alert content must not leak to a corporate proxy, and local servers stay reachable.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -32,7 +32,7 @@ class OpenAICompatBackend:
         self.model_name = model or "unknown"
 
     def discover_model_name(self) -> str:
-        """model을 비워 뒀으면 서버의 /v1/models에서 첫 모델 이름을 가져온다 (측정 기록용). 실패하면 그대로."""
+        """If no model is configured, take the first name from /v1/models (for reports). Keeps the old name on failure."""
         if self._model:
             return self.model_name
         url = self._url.rsplit("/chat/completions", 1)[0] + "/models"
@@ -77,7 +77,7 @@ class OpenAICompatBackend:
         except urllib.error.HTTPError as e:
             detail = e.read(200).decode("utf-8", "replace") if e.fp else ""
             return fail(f"HTTP {e.code}: {detail}".strip())
-        except (urllib.error.URLError, OSError) as e:  # 연결 실패, 타임아웃
+        except (urllib.error.URLError, OSError) as e:  # connection refused, timeout
             return fail(f"connection error: {getattr(e, 'reason', e)}")
         latency_ms = (time.perf_counter() - t0) * 1000
 

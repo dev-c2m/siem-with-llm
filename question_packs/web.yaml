@@ -1,5 +1,5 @@
-# 웹 공격 알림용 질문팩. 분석가의 판단 체크리스트를 Yes/No 질문 3개로 바꾼 것.
-# 질문을 고치면 version을 올리고 eval로 정확도를 다시 잰다.
+# Question pack for web attack alerts: an analyst's checklist as three Yes/No questions.
+# After changing a question, bump version and re-measure accuracy with eval.
 name: web
 version: 1
 system_prompt: >-

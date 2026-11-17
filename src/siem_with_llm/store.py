@@ -1,6 +1,6 @@
-"""서비스 상태 저장소 (SQLite): 수신 큐, 판정, 피드백, 룰별 모드, 감사 로그.
+"""Service state in SQLite: ingest queue, judgments, feedback, per-rule modes, audit log.
 
-원본 이벤트(raw)는 판정이 저장되면 지운다. 실제 로그를 오래 보관하지 않기 위해서다.
+The raw event is deleted once its judgment is saved, so real logs are not kept around.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS feedback (
 
 
 def _ts(dt: datetime) -> str:
-    """정렬·비교가 문자열 순서와 같도록 자릿수를 고정한 시각 문자열."""
+    # Fixed width so that string order matches time order in SQL comparisons.
     return dt.isoformat(timespec="microseconds")
 
 
@@ -104,7 +104,7 @@ class Store:
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         with self._lock:
-            self._db.execute("PRAGMA secure_delete=ON")  # 지운 raw를 파일 안에서도 0으로 덮어쓴다
+            self._db.execute("PRAGMA secure_delete=ON")  # deleted raw events are zeroed on disk too
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
 
@@ -113,7 +113,6 @@ class Store:
             self._db.close()
 
     def _tx(self, fn):
-        """잠금 + 트랜잭션 안에서 fn(conn) 실행."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -128,14 +127,12 @@ class Store:
         with self._lock:
             return self._db.execute(sql, args).fetchall()
 
-    # ---- 큐 ----
-
     def enqueue(self, source: str, event_id: str, rule_id: str, raw: dict, received_at: datetime) -> bool:
         def run(db):
             cur = db.execute(
                 "INSERT OR IGNORE INTO events (source, event_id, rule_id, raw, received_at, status) "
                 "VALUES (?, ?, ?, ?, ?, 'pending')",
-                # raw는 ASCII로 저장: 공격자 값에 짝 없는 서로게이트가 있어도 저장이 깨지지 않게
+                # ASCII JSON: a lone surrogate in an attacker value cannot break the insert.
                 (source, event_id, rule_id, json.dumps(raw), _ts(received_at)))
             return cur.rowcount == 1
         return self._tx(run)
@@ -158,11 +155,10 @@ class Store:
         return self._claim("", (), order, limit)
 
     def claim_stale(self, cutoff: datetime, limit: int) -> list[QueuedEvent]:
-        """cutoff보다 먼저 받은 대기 이벤트를 꺼낸다 (판정하지 않고 unjudged로 기록할 것들)."""
+        """Pending events received before cutoff; they are recorded as unjudged without the LLM."""
         return self._claim("AND received_at < ?", (_ts(cutoff),), "received_at, row_id", limit)
 
     def release(self, row_ids: list[int]) -> None:
-        """처리하다 실패한 이벤트를 대기 상태로 되돌린다."""
         if row_ids:
             self._tx(lambda db: db.executemany(
                 "UPDATE events SET status = 'pending' WHERE row_id = ? AND status = 'processing'",
@@ -178,8 +174,6 @@ class Store:
     def raw_of(self, source: str, event_id: str) -> dict | None:
         rows = self._query("SELECT raw FROM events WHERE source = ? AND event_id = ?", (source, event_id))
         return json.loads(rows[0]["raw"]) if rows and rows[0]["raw"] else None
-
-    # ---- 판정 ----
 
     def save_judgment(self, rec: JudgmentRecord) -> None:
         def run(db):
@@ -201,8 +195,6 @@ class Store:
                               r["ai_action"], r["risk_score"], r["mode"], json.loads(r["probs"]), r["model"],
                               r["latency_ms"], datetime.fromisoformat(r["judged_at"]))
 
-    # ---- 룰별 모드 ----
-
     def get_mode(self, source: str, rule_id: str) -> str | None:
         rows = self._query("SELECT mode FROM rule_modes WHERE source = ? AND rule_id = ?", (source, rule_id))
         return rows[0]["mode"] if rows else None
@@ -218,8 +210,6 @@ class Store:
             "ORDER BY source, rule_id")
         return [(r["source"], r["rule_id"]) for r in rows]
 
-    # ---- 감사 로그 ----
-
     def add_audit(self, at: datetime, actor: str, action: str, source: str | None, rule_id: str | None,
                   detail: dict) -> None:
         self._tx(lambda db: db.execute(
@@ -231,8 +221,6 @@ class Store:
             "SELECT at, actor, action, source, rule_id, detail FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
         return [{"at": datetime.fromisoformat(r["at"]), "actor": r["actor"], "action": r["action"],
                  "source": r["source"], "rule_id": r["rule_id"], "detail": json.loads(r["detail"])} for r in rows]
-
-    # ---- 피드백 ----
 
     def upsert_feedback(self, source: str, event_id: str, label: str, analyst: str | None, at: datetime) -> None:
         self._tx(lambda db: db.execute(

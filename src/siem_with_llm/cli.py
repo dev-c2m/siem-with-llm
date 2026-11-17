@@ -1,10 +1,10 @@
-"""명령줄 도구.
+"""Command-line interface.
 
-  siem-with-llm judge --config config.yaml --input events.jsonl     이벤트를 판단해 JSONL로 출력
-  siem-with-llm eval  --config config.yaml --dataset datasets/x.jsonl  정답 데이터셋으로 정확도·속도 측정
-  siem-with-llm serve --config config.yaml                          판정 서비스 실행 (수신 API + 워커)
-  siem-with-llm modes list|set|history --config config.yaml         룰별 모드 보기·바꾸기·변경 기록
-  siem-with-llm feedback import --config config.yaml labels.csv     분석가 피드백 CSV 가져오기
+  siem-with-llm judge --config config.yaml --input events.jsonl      judge events, print JSONL
+  siem-with-llm eval  --config config.yaml --dataset datasets/x.jsonl  accuracy and speed on labeled data
+  siem-with-llm serve --config config.yaml                           run the service (ingest API + worker)
+  siem-with-llm modes list|set|history --config config.yaml          per-rule modes and their change log
+  siem-with-llm feedback import --config config.yaml labels.csv      import analyst labels from CSV
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from .service import Service, build_judge, open_store
 
 
 class InputError(ValueError):
-    """입력 파일 내용이 잘못됐을 때 (줄 번호 포함)."""
+    """Invalid input file content (with the line number)."""
 
 
 def _read_jsonl(path: Path) -> list[tuple[int, dict]]:
@@ -39,16 +39,16 @@ def _read_jsonl(path: Path) -> list[tuple[int, dict]]:
     try:
         lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
     except OSError as e:
-        raise InputError(f"파일을 읽을 수 없음: {path}: {e}") from e
+        raise InputError(f"cannot read {path}: {e}") from e
     for no, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
             obj = json.loads(line)
         except ValueError as e:
-            raise InputError(f"{path} line {no}: JSON이 아님: {e}") from e
+            raise InputError(f"{path} line {no}: not JSON: {e}") from e
         if not isinstance(obj, dict):
-            raise InputError(f"{path} line {no}: JSON 객체가 아님")
+            raise InputError(f"{path} line {no}: not a JSON object")
         out.append((no, obj))
     return out
 
@@ -98,23 +98,23 @@ def _fmt(v: float | None, pct: bool = True) -> str:
 
 
 def _print_report(r: EvalReport, dataset: Path, model: str, elapsed_s: float, concurrency: int) -> None:
-    print(f"데이터셋: {dataset.name}  모델: {model}  알림 {r.n}건")
-    rate = f"초당 {r.n / elapsed_s:.1f}건" if elapsed_s > 0 else "-"
-    print(f"  전체 처리 시간                 {elapsed_s:.2f}초 ({rate})")
-    print(f"  정확도(3분류, 사람 확인 제외)  {_fmt(r.accuracy_3class)}")
-    print(f"  정확도(정탐/오탐)              {_fmt(r.accuracy_2class)}")
-    print(f"  오탐 판정의 정밀도             {_fmt(r.fp_precision)}")
-    print(f"  정탐 누락                      {r.missed_tp}건 {', '.join(r.missed_tp_ids)}".rstrip())
-    print(f"  사람 확인으로 넘긴 비율        {_fmt(r.escalation_rate)} ({r.n_escalated}건)")
-    note = f" (동시 {concurrency}개라 다른 알림 대기 시간 포함)" if concurrency > 1 else ""
-    print(f"  알림별 지연 p50 / p95          {r.latency_p50_ms:.0f}ms / {r.latency_p95_ms:.0f}ms{note}")
+    print(f"Dataset: {dataset.name}  model: {model}  alerts: {r.n}")
+    rate = f"{r.n / elapsed_s:.1f}/s" if elapsed_s > 0 else "-"
+    print(f"  Total time                       {elapsed_s:.2f}s ({rate})")
+    print(f"  Accuracy (3-class, judged only)  {_fmt(r.accuracy_3class)}")
+    print(f"  Accuracy (attack vs benign)      {_fmt(r.accuracy_2class)}")
+    print(f"  Precision of fp verdicts         {_fmt(r.fp_precision)}")
+    print(f"  Missed true positives            {r.missed_tp} {', '.join(r.missed_tp_ids)}".rstrip())
+    print(f"  Escalated to a human             {_fmt(r.escalation_rate)} ({r.n_escalated})")
+    note = f" (concurrency {concurrency}: includes waiting for other alerts)" if concurrency > 1 else ""
+    print(f"  Per-alert latency p50 / p95      {r.latency_p50_ms:.0f}ms / {r.latency_p95_ms:.0f}ms{note}")
     verdicts = sorted({v for row in r.confusion.values() for v in row})
     if verdicts:
-        print("\n  정답 \\ 판정  " + "  ".join(f"{v:>22}" for v in verdicts))
+        print("\n  label \\ verdict  " + "  ".join(f"{v:>22}" for v in verdicts))
         for label in LABELS:
             row = r.confusion.get(label, {})
             if row:
-                print(f"  {label:<12}  " + "  ".join(f"{row.get(v, 0):>22}" for v in verdicts))
+                print(f"  {label:<15}  " + "  ".join(f"{row.get(v, 0):>22}" for v in verdicts))
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
@@ -126,11 +126,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     for no, raw in rows:
         label = raw.get("label")
         if label not in LABELS:
-            raise InputError(f"{path} line {no}: 라벨 '{label}'은 {', '.join(LABELS)} 중 하나여야 함")
+            raise InputError(f"{path} line {no}: label '{label}' must be one of: {', '.join(LABELS)}")
     alerts = _normalize_rows(path, rows, mapping)
     for (no, raw), a in zip(rows, alerts):
         if a.event_id in labels:
-            raise InputError(f"{path} line {no}: id 중복 '{a.event_id}'")
+            raise InputError(f"{path} line {no}: duplicate id '{a.event_id}'")
         labels[a.event_id] = raw["label"]
     t0 = time.perf_counter()
     judgments = judge.judge(alerts)
@@ -141,8 +141,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print()
         for j in judgments:
             rec = _judgment_record(j)
-            print(f"  {rec['event_id']:<6} 정답={labels[j.alert.event_id]:<11} 판정={rec['verdict']:<24} "
-                  f"신뢰도={rec['confidence']:.2f}  " + " ".join(f"{k}={v}" for k, v in rec["probs"].items()))
+            print(f"  {rec['event_id']:<6} label={labels[j.alert.event_id]:<11} verdict={rec['verdict']:<24} "
+                  f"confidence={rec['confidence']:.2f}  " + " ".join(f"{k}={v}" for k, v in rec["probs"].items()))
     if args.report:
         out = Path(args.report)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -160,12 +160,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     svc = Service(load_config(Path(args.config)))
     svc.start()
     host, port = svc.address
-    print(f"수신 대기: http://{host}:{port}", flush=True)
+    print(f"Listening on http://{host}:{port}", flush=True)
     try:
-        while True:  # Windows에서는 시간 제한 없는 Event.wait()가 Ctrl+C를 받지 못할 수 있어 짧게 끊어 잔다
+        # Short sleeps instead of an untimed Event.wait(): on Windows that wait may ignore Ctrl+C.
+        while True:
             time.sleep(1.0)
     except KeyboardInterrupt:
-        print("종료 중...", flush=True)
+        print("Shutting down...", flush=True)
     finally:
         svc.stop()
     return 0
@@ -181,11 +182,11 @@ def cmd_modes_list(args: argparse.Namespace) -> int:
     store, modes = _rule_modes(cfg)
     try:
         rules = sorted(set(store.list_rules()) | set(cfg.pinned_observe))
-        print("source  rule_id  mode  표본  일치율(3분류)  오탐정밀도  정탐누락  자동종결가능")
+        print("source  rule_id  mode  labeled  agreement(3-class)  fp_precision  missed_tp  auto_close_ok")
         for source, rule_id in rules:
             st = modes.stats(source, rule_id)
-            pinned = " (고정)" if (source, rule_id) in cfg.pinned_observe else ""
-            ok = "예" if st.eligible_auto_close else "아니오 (" + ", ".join(st.reasons) + ")"
+            pinned = " (pinned)" if (source, rule_id) in cfg.pinned_observe else ""
+            ok = "yes" if st.eligible_auto_close else "no (" + ", ".join(st.reasons) + ")"
             print(f"{source}  {rule_id}  {st.mode}{pinned}  {st.n_labeled}  {_fmt(st.agreement_3class)}  "
                   f"{_fmt(st.fp_precision)}  {st.missed_tp}  {ok}")
     finally:
@@ -201,7 +202,7 @@ def cmd_modes_set(args: argparse.Namespace) -> int:
                                 force=args.force, reason=args.reason)
     finally:
         store.close()
-    print(f"{args.source}:{args.rule_id} {before} → {args.mode}")
+    print(f"{args.source}:{args.rule_id} {before} -> {args.mode}")
     return 0
 
 
@@ -226,66 +227,69 @@ def cmd_feedback_import(args: argparse.Namespace) -> int:
                                 default_source=args.source)
     finally:
         store.close()
-    print(f"피드백 {r.n}건 (판정과 연결 {r.matched}건, 정탐 누락 {r.missed_tp}건, 강등 {r.demoted}건)")
+    print(f"Imported {r.n} labels ({r.matched} matched a judgment, {r.missed_tp} missed true positives, "
+          f"{r.demoted} rules demoted)")
     return 0
 
 
 def _default_actor() -> str:
     try:
         return getpass.getuser()
-    except Exception:  # noqa: BLE001 - 사용자 이름을 못 얻는 환경
+    except Exception:  # noqa: BLE001
         return "unknown"
 
 
 def _parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="siem-with-llm", description="SIEM 이벤트를 로컬 LLM으로 정탐/오탐 판단")
+    ap = argparse.ArgumentParser(prog="siem-with-llm",
+                                 description="Triage SIEM alerts as true/false positives with a local LLM")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
 
-    j = sub.add_parser("judge", help="이벤트 파일(JSONL)을 판단해 한 줄에 하나씩 JSON으로 출력")
+    j = sub.add_parser("judge", help="judge events from a JSONL file, print one JSON line per event")
     j.add_argument("--config", required=True)
     j.add_argument("--input", required=True)
     j.add_argument("--mode", choices=MODES, default="observe")
     j.add_argument("--seed", type=int, default=0)
     j.set_defaults(func=cmd_judge)
 
-    e = sub.add_parser("eval", help="정답 데이터셋으로 정확도와 속도 측정")
+    e = sub.add_parser("eval", help="measure accuracy and speed on a labeled dataset")
     e.add_argument("--config", required=True)
     e.add_argument("--dataset", required=True)
-    e.add_argument("--report", help="결과를 JSON으로 저장할 경로")
+    e.add_argument("--report", help="write the results as JSON to this path")
     e.add_argument("--seed", type=int, default=0)
-    e.add_argument("--verbose", action="store_true", help="알림별 판정과 질문별 확률도 출력")
+    e.add_argument("--verbose", action="store_true", help="also print each verdict and question probability")
     e.set_defaults(func=cmd_eval)
 
-    sv = sub.add_parser("serve", help="판정 서비스 실행: 수신 API로 이벤트를 받아 큐에서 판정")
+    sv = sub.add_parser("serve", help="run the service: receive events over HTTP and judge them from a queue")
     sv.add_argument("--config", required=True)
     sv.set_defaults(func=cmd_serve)
 
-    m = sub.add_parser("modes", help="룰별 모드(observe, prioritize, auto_close) 관리")
+    m = sub.add_parser("modes", help="per-rule modes (observe, prioritize, auto_close)")
     msub = m.add_subparsers(dest="modes_command", required=True)
-    ml = msub.add_parser("list", help="룰마다 모드와 피드백 통계")
+    ml = msub.add_parser("list", help="mode and feedback statistics for each rule")
     ml.add_argument("--config", required=True)
     ml.set_defaults(func=cmd_modes_list)
-    ms = msub.add_parser("set", help="룰의 모드 바꾸기 (감사 로그에 남음)")
+    ms = msub.add_parser("set", help="change a rule's mode (recorded in the audit log)")
     ms.add_argument("--config", required=True)
     ms.add_argument("source")
     ms.add_argument("rule_id")
     ms.add_argument("mode", choices=MODES)
-    ms.add_argument("--force", action="store_true", help="auto_close 기준 미달이어도 올림 (--reason 필수)")
-    ms.add_argument("--reason", help="바꾸는 이유")
-    ms.add_argument("--actor", default=_default_actor(), help="바꾸는 사람 (기본: 현재 사용자)")
+    ms.add_argument("--force", action="store_true",
+                    help="promote to auto_close even if the criteria are not met (requires --reason)")
+    ms.add_argument("--reason", help="why the mode is changed")
+    ms.add_argument("--actor", default=_default_actor(), help="who changes it (default: current user)")
     ms.set_defaults(func=cmd_modes_set)
-    mh = msub.add_parser("history", help="모드 변경 기록 (최신순)")
+    mh = msub.add_parser("history", help="mode change log, newest first")
     mh.add_argument("--config", required=True)
     mh.add_argument("--limit", type=int, default=20)
     mh.set_defaults(func=cmd_modes_history)
 
-    f = sub.add_parser("feedback", help="분석가 피드백(정답 라벨)")
+    f = sub.add_parser("feedback", help="analyst feedback (ground-truth labels)")
     fsub = f.add_subparsers(dest="feedback_command", required=True)
-    fi = fsub.add_parser("import", help="CSV 가져오기 (열: event_id, label, 선택 source, analyst)")
+    fi = fsub.add_parser("import", help="import a CSV (columns: event_id, label, optional source, analyst)")
     fi.add_argument("--config", required=True)
     fi.add_argument("csv")
-    fi.add_argument("--source", help="CSV에 source 열이 없을 때 쓸 source")
+    fi.add_argument("--source", help="source to use when the CSV has no source column")
     fi.set_defaults(func=cmd_feedback_import)
     return ap
 
@@ -301,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (ConfigError, MappingError, PackError, InputError, ValueError, OSError) as e:
-        print(f"오류: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr)
         return 2
 
 

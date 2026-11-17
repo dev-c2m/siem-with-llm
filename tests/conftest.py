@@ -1,4 +1,4 @@
-"""테스트 공용 픽스처. llm_stub: OpenAI 호환 API 흉내를 내는 로컬 HTTP 서버 (GPU 없이 테스트)."""
+"""Shared fixtures. llm_stub: a local HTTP server that mimics an OpenAI-compatible API (no GPU needed)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ class LLMStub:
         self.requests: list[dict] = []
         self.headers: list[dict] = []
         self._handler = lambda req: (200, DEFAULT_BODY)
-        self.models_body: bytes | None = None  # GET /v1/models 응답. None이면 404
+        self.models_body: bytes | None = None  # GET /v1/models response; None means 404
         stub = self
 
         class Handler(BaseHTTPRequestHandler):

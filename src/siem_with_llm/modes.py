@@ -1,7 +1,7 @@
-"""룰별 모드(observe → prioritize → auto_close), 승격 기준, 감사 로그, 자동 강등.
+"""Per-rule modes (observe -> prioritize -> auto_close), promotion criteria and auto-demotion.
 
-auto_close로 올리려면 피드백 표본이 기준을 넘어야 한다. 기준 미달이어도 사람이 이유를 적고
-force로 올릴 수 있지만, 고정 관찰 룰은 어떤 경우에도 observe에 머문다.
+Promotion to auto_close needs enough analyst feedback. A human can force it with a reason, but a
+pinned rule always stays in observe.
 """
 
 from __future__ import annotations
@@ -65,13 +65,13 @@ class RuleModes:
         p = self.promotion
         reasons: list[str] = []
         if len(pairs) < p.min_samples:
-            reasons.append(f"표본 {len(pairs)}/{p.min_samples}건")
+            reasons.append(f"samples {len(pairs)}/{p.min_samples}")
         if fp_precision is None:
-            reasons.append("오탐 정밀도 없음")
+            reasons.append("no fp precision yet")
         elif fp_precision < p.min_fp_precision:
-            reasons.append(f"오탐 정밀도 {fp_precision:.3f} < {p.min_fp_precision:.3f}")
+            reasons.append(f"fp precision {fp_precision:.3f} < {p.min_fp_precision:.3f}")
         if missed > p.max_missed_tp:
-            reasons.append(f"정탐 누락 {missed}건 > {p.max_missed_tp}건")
+            reasons.append(f"missed true positives {missed} > {p.max_missed_tp}")
 
         return RuleStats(
             source=source, rule_id=rule_id, mode=self.mode_for(source, rule_id), n_labeled=len(pairs),
@@ -84,14 +84,14 @@ class RuleModes:
     def set_mode(self, source: str, rule_id: str, mode: str, actor: str, now: datetime,
                  force: bool = False, reason: str | None = None) -> str:
         if mode not in MODES:
-            raise ModeError(f"모르는 모드: {mode} (가능: {', '.join(MODES)})")
+            raise ModeError(f"unknown mode: {mode} (expected one of: {', '.join(MODES)})")
         if (source, rule_id) in self.pinned and mode != "observe":
-            raise ModeError(f"고정 관찰 룰은 observe만 가능: {source}/{rule_id}")
+            raise ModeError(f"pinned rule can only be in observe: {source}/{rule_id}")
         if force and not (reason and reason.strip()):
-            raise ModeError("force에는 reason 필요")
+            raise ModeError("force requires a reason")
         st = self.stats(source, rule_id)
         if mode == "auto_close" and not st.eligible_auto_close and not force:
-            raise ModeError("auto_close 기준 미달: " + ", ".join(st.reasons))
+            raise ModeError("auto_close criteria not met: " + ", ".join(st.reasons))
         previous = self.mode_for(source, rule_id)
         self.store.set_mode_row(source, rule_id, mode, now)
         self.store.add_audit(now, actor, "set_mode", source, rule_id, {

@@ -46,7 +46,7 @@ def test_save_judgment_marks_done_and_clears_raw(tmp_path):
     s.save_judgment(rec("e1"))
     assert s.pending_count() == 0 and s.get_judgment("generic", "e1") == rec("e1")
     assert s.raw_of("generic", "e1") is None and s.get_judgment("generic", "nope") is None
-    s.save_judgment(rec("x9"))  # 이벤트 행 없이도 저장
+    s.save_judgment(rec("x9"))  # saved even without an events row
     assert s.get_judgment("generic", "x9").verdict == "fp"
 
 

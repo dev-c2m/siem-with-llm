@@ -1,3 +1,3 @@
-"""siem-with-llm: SIEM 이벤트를 로컬 LLM으로 빠르게 정탐/오탐 판단한다."""
+"""siem-with-llm: fast true/false positive triage of SIEM alerts with a local LLM."""
 
 __version__ = "0.0.1"

@@ -61,7 +61,7 @@ def test_partner_rules_override_mode():
 def test_auto_close_only_confident_fp():
     assert decide(P(0.0, 0.0, 0.97), A(), E, CFG, "auto_close", R()).ai_action == "auto_close"
     assert decide(P(0.10, 0.0, 0.80), A(), E, CFG, "auto_close", R()).ai_action == "prioritize"
-    # 차단된 공격(tp_failed)은 확신이 높아도 자동 종결하지 않는다
+    # A blocked attack (tp_failed) is never auto-closed, however confident.
     assert decide(P(0.99, 0.0, 0.0), A("blocked"), E, CFG, "auto_close", R()).ai_action == "prioritize"
 
 

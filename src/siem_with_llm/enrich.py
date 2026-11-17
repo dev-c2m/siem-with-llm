@@ -1,4 +1,4 @@
-"""알림에 판단 근거를 덧붙인다: 협력사 대역 여부, 출발지 알림 수, 응답 크기 배수."""
+"""Adds context to an alert: partner range, alerts per source, response size ratio."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 def load_partner_cidrs(path: Path | None) -> list[Network]:
-    """한 줄에 CIDR 또는 IP 하나. `#` 뒤는 주석, 빈 줄은 무시. 단일 IP는 /32(/128)."""
+    """One CIDR or IP per line. `#` starts a comment, blank lines are ignored. A bare IP is /32 (/128)."""
     if path is None:
         return []
     nets: list[Network] = []
@@ -24,7 +24,7 @@ def load_partner_cidrs(path: Path | None) -> list[Network]:
         try:
             nets.append(ipaddress.ip_network(s, strict=False))
         except ValueError as e:
-            raise ValueError(f"{path} line {no}: 잘못된 CIDR/IP '{s}'") from e
+            raise ValueError(f"{path} line {no}: invalid CIDR/IP '{s}'") from e
     return nets
 
 

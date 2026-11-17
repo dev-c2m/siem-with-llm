@@ -1,4 +1,4 @@
-"""분석가 피드백(정답 라벨) 기록. 정탐 누락이 확인되면 그 룰을 바로 observe로 내린다."""
+"""Analyst feedback (ground-truth labels). A confirmed missed true positive demotes the rule to observe."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from .store import Store
 
 @dataclass(frozen=True)
 class FeedbackResult:
-    matched: bool  # 같은 이벤트의 판정이 있었는가
+    matched: bool  # a judgment exists for the same event
     missed_tp: bool
     demoted: bool
 
@@ -31,7 +31,7 @@ class ImportSummary:
 def record_feedback(store: Store, modes: RuleModes, source: str, event_id: str, label: str,
                     analyst: str | None, now: datetime) -> FeedbackResult:
     if label not in LABELS:
-        raise ValueError(f"모르는 label: {label!r} (가능: {', '.join(LABELS)})")
+        raise ValueError(f"unknown label: {label!r} (expected one of: {', '.join(LABELS)})")
     store.upsert_feedback(source, event_id, label, analyst, now)
     j = store.get_judgment(source, event_id)
     if j is None:
@@ -45,14 +45,14 @@ def record_feedback(store: Store, modes: RuleModes, source: str, event_id: str, 
 
 def import_feedback_csv(path: Path, store: Store, modes: RuleModes, now: datetime,
                         default_source: str | None = None) -> ImportSummary:
-    """CSV를 모두 검사한 뒤에만 저장한다. 한 줄이라도 틀리면 아무것도 저장하지 않는다."""
+    """Validates the whole CSV before saving anything: one bad line means nothing is saved."""
     path = Path(path)
     rows: list[tuple[str, str, str, str | None]] = []
     with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         missing = {"event_id", "label"} - set(reader.fieldnames or ())
         if missing:
-            raise ValueError(f"{path} line 1: 필수 열 없음: {', '.join(sorted(missing))}")
+            raise ValueError(f"{path} line 1: missing required columns: {', '.join(sorted(missing))}")
         for rec in reader:
             n = reader.line_num
             source = (rec.get("source") or "").strip() or default_source
@@ -60,11 +60,11 @@ def import_feedback_csv(path: Path, store: Store, modes: RuleModes, now: datetim
             label = (rec.get("label") or "").strip()
             analyst = (rec.get("analyst") or "").strip() or None
             if not source:
-                raise ValueError(f"{path} line {n}: source가 비었고 기본 source도 없음")
+                raise ValueError(f"{path} line {n}: empty source and no default source given")
             if not event_id:
-                raise ValueError(f"{path} line {n}: event_id가 비었음")
+                raise ValueError(f"{path} line {n}: empty event_id")
             if label not in LABELS:
-                raise ValueError(f"{path} line {n}: 모르는 label {label!r} (가능: {', '.join(LABELS)})")
+                raise ValueError(f"{path} line {n}: unknown label {label!r} (expected one of: {', '.join(LABELS)})")
             rows.append((source, event_id, label, analyst))
 
     matched = missed = demoted = 0
