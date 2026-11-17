@@ -1,0 +1,24 @@
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+
+# 모델 파일
+*.gguf
+
+# 상태 DB
+*.db
+*.sqlite
+*.sqlite3
+
+# 비밀값
+.env
+
+# 측정 결과, 실제 로그
+reports/
+data/real/
+
+# 개발 전용 (사용자에게 필요 없는 것): 개발 메모, 프로토타입, 개발 도구, AI 작업 규칙
+local/
+CLAUDE.md
