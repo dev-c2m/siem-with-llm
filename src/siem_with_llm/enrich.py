@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import bisect
 import ipaddress
-from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .models import Alert, Enrichment
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+MAX_PER_SOURCE = 10_000  # the count saturates here; bounds memory under a flood from one IP
+SWEEP_EVERY = 1000
 
 
 def load_partner_cidrs(path: Path | None) -> list[Network]:
@@ -31,8 +34,14 @@ def load_partner_cidrs(path: Path | None) -> list[Network]:
 class Enricher:
     def __init__(self, partner_networks: list[Network], window_s: int = 300):
         self._nets = list(partner_networks)
-        self._window_s = window_s
-        self._seen: dict[str, deque[datetime]] = defaultdict(deque)
+        self._window = timedelta(seconds=window_s)
+        self._seen: dict[str, list[datetime]] = {}  # sorted timestamps per source IP
+        self._latest: datetime | None = None
+        self._calls = 0
+
+    @property
+    def tracked_sources(self) -> int:
+        return len(self._seen)
 
     def _is_partner(self, src_ip: str | None) -> bool:
         if not src_ip:
@@ -44,13 +53,29 @@ class Enricher:
         return any(ip.version == n.version and ip in n for n in self._nets)
 
     def _count(self, src_ip: str | None, ts: datetime) -> int:
+        """Alerts from src_ip within window_s of ts, either side: the queue may deliver alerts out of order."""
         if not src_ip:
             return 0
-        q = self._seen[src_ip]
-        q.append(ts)
-        while q and (ts - q[0]).total_seconds() > self._window_s:
-            q.popleft()
-        return len(q)
+        if self._latest is None or ts > self._latest:
+            self._latest = ts
+        times = self._seen.setdefault(src_ip, [])
+        bisect.insort(times, ts)
+        n = bisect.bisect_right(times, ts + self._window) - bisect.bisect_left(times, ts - self._window)
+
+        # Keep two windows of history so that a late alert still sees its neighbours.
+        horizon = self._latest - 2 * self._window
+        del times[:bisect.bisect_left(times, horizon)]
+        del times[:-MAX_PER_SOURCE]
+        if not times:
+            del self._seen[src_ip]
+        self._calls += 1
+        if self._calls % SWEEP_EVERY == 0:
+            self._sweep(horizon)
+        return n
+
+    def _sweep(self, horizon: datetime) -> None:
+        for ip in [ip for ip, times in self._seen.items() if times[-1] < horizon]:
+            del self._seen[ip]
 
     def enrich(self, alert: Alert, now: datetime | None = None) -> Enrichment:
         ts = alert.timestamp or now or datetime.now(timezone.utc)

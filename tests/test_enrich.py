@@ -42,6 +42,24 @@ def test_src_alert_count_window():
     assert e.enrich(alert("5", None, T0)).src_alert_count == 0
 
 
+def test_src_alert_count_out_of_order():
+    e = Enricher([], window_s=300)
+    e.enrich(alert("1", "203.0.113.9", T0 + timedelta(seconds=500)))
+    e.enrich(alert("2", "203.0.113.9", T0))
+    assert e.enrich(alert("3", "203.0.113.9", T0 + timedelta(seconds=600))).src_alert_count == 2
+    assert e.enrich(alert("4", "203.0.113.9", T0 + timedelta(seconds=100))).src_alert_count == 2
+
+
+def test_old_sources_are_forgotten():
+    e = Enricher([], window_s=300)
+    for i in range(2000):
+        e.enrich(alert(f"a{i}", f"2001:db8:1::{i:x}", T0))
+    later = T0 + timedelta(seconds=10_000)
+    for i in range(1000):
+        e.enrich(alert(f"b{i}", f"2001:db8:2::{i:x}", later))
+    assert e.tracked_sources <= 1000
+
+
 def test_resp_ratio():
     e = Enricher([])
     assert e.enrich(alert("1", None, T0, resp=1000, base=250)).resp_ratio == 4.0
