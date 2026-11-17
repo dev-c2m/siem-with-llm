@@ -66,3 +66,18 @@ def test_build_sinks(tmp_path):
         s.close()
     with pytest.raises(ValueError, match="type"):
         build_sinks([{"type": "kafka"}])
+
+
+def test_syslog_tcp_backs_off_after_connect_failure(monkeypatch):
+    calls = []
+
+    def refuse(addr, timeout=None):
+        calls.append(timeout)
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    sink = SyslogSink("127.0.0.1", 9, "tcp")
+    for _ in range(3):
+        with pytest.raises(OSError):
+            sink.write({"event_id": "e1"})
+    assert len(calls) == 1 and calls[0] <= 2

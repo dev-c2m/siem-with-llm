@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,8 @@ from typing import Protocol
 from .store import JudgmentRecord
 
 _PRI = 134  # local0.info
+CONNECT_TIMEOUT_S = 2.0
+RETRY_AFTER_S = 30.0
 
 
 def _round(v):
@@ -74,6 +77,7 @@ class SyslogSink:
         self._hostname = _hostname()
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._retry_at = 0.0  # TCP 연결 실패 뒤 이 시각(monotonic)까지는 다시 연결하지 않는다
 
     def _message(self, record: dict) -> bytes:
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -88,12 +92,16 @@ class SyslogSink:
                     self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 self._sock.sendto(msg, (self.host, self.port))
                 return
+            if self._sock is None and time.monotonic() < self._retry_at:
+                # 대상이 꺼져 있을 때 알림마다 연결 대기 시간을 쓰면 워커 전체가 느려진다
+                raise ConnectionError(f"{self.name}: 연결 실패 후 재시도 대기 중")
             try:
                 if self._sock is None:
-                    self._sock = socket.create_connection((self.host, self.port), timeout=5)
+                    self._sock = socket.create_connection((self.host, self.port), timeout=CONNECT_TIMEOUT_S)
                 self._sock.sendall(f"{len(msg)} ".encode("ascii") + msg)
             except OSError:
-                self._close_sock()  # 다음 쓰기에서 다시 연결
+                self._close_sock()
+                self._retry_at = time.monotonic() + RETRY_AFTER_S
                 raise
 
     def _close_sock(self) -> None:
