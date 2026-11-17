@@ -161,7 +161,7 @@ def _service(values: dict, under_base) -> ServiceConfig:
         numbers = [int(svc.batch_size), int(svc.max_age_s), int(svc.max_queue), int(svc.max_body_bytes)]
     except (TypeError, ValueError) as e:
         raise ConfigError(f"'service' 숫자 항목이 잘못됨: {e}") from e
-    if not 0 < port < 65536:
+    if not 0 <= port < 65536:  # 0이면 OS가 빈 포트를 고른다
         raise ConfigError(f"service.port 범위 오류: {svc.port}")
     if min(numbers) < 1:
         raise ConfigError("service의 batch_size, max_age_s, max_queue, max_body_bytes는 1 이상이어야 함")

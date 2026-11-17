@@ -2,26 +2,33 @@
 
   siem-with-llm judge --config config.yaml --input events.jsonl     이벤트를 판단해 JSONL로 출력
   siem-with-llm eval  --config config.yaml --dataset datasets/x.jsonl  정답 데이터셋으로 정확도·속도 측정
+  siem-with-llm serve --config config.yaml                          판정 서비스 실행 (수신 API + 워커)
+  siem-with-llm modes list|set|history --config config.yaml         룰별 모드 보기·바꾸기·변경 기록
+  siem-with-llm feedback import --config config.yaml labels.csv     분석가 피드백 CSV 가져오기
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
-import random
+import logging
 import sys
+import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
-from .backends.openai_compat import OpenAICompatBackend
 from .config import Config, ConfigError, load_config
 from .engine import Judge
-from .enrich import Enricher, load_partner_cidrs
 from .evaluate import EvalReport, evaluate
+from .feedback import import_feedback_csv
 from .mapping import MappingError, load_mapping, normalize
 from .models import LABELS, MODES, Alert, Judgment
-from .questions import PackError, load_pack
+from .modes import RuleModes
+from .questions import PackError
+from .service import Service, build_judge, open_store
 
 
 class InputError(ValueError):
@@ -49,13 +56,7 @@ def _read_jsonl(path: Path) -> list[tuple[int, dict]]:
 
 def _build_judge(cfg: Config, seed: int | None) -> tuple[Judge, object]:
     mapping = load_mapping(cfg.mapping)
-    pack = load_pack(cfg.question_pack)
-    backend = OpenAICompatBackend(cfg.llm.base_url, model=cfg.llm.model, api_key=cfg.llm.api_key(),
-                                  timeout_s=float(cfg.llm.timeout_s), top_logprobs=int(cfg.llm.top_logprobs))
-    backend.discover_model_name()
-    enricher = Enricher(load_partner_cidrs(cfg.partner_cidrs_file), window_s=cfg.src_window_s)
-    rng = random.Random(seed)
-    return Judge(pack, backend, enricher, cfg.policy, concurrency=int(cfg.llm.concurrency), rng=rng), mapping
+    return build_judge(cfg, seed), mapping
 
 
 def _normalize_rows(path: Path, rows: list[tuple[int, dict]], mapping) -> list[Alert]:
@@ -155,6 +156,87 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    svc = Service(load_config(Path(args.config)))
+    svc.start()
+    host, port = svc.address
+    print(f"수신 대기: http://{host}:{port}", flush=True)
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        print("종료 중...", flush=True)
+    finally:
+        svc.stop()
+    return 0
+
+
+def _rule_modes(cfg: Config):
+    store = open_store(cfg.service)
+    return store, RuleModes(store, cfg.promotion, cfg.pinned_observe)
+
+
+def cmd_modes_list(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    store, modes = _rule_modes(cfg)
+    try:
+        rules = sorted(set(store.list_rules()) | set(cfg.pinned_observe))
+        print("source  rule_id  mode  표본  일치율(3분류)  오탐정밀도  정탐누락  자동종결가능")
+        for source, rule_id in rules:
+            st = modes.stats(source, rule_id)
+            pinned = " (고정)" if (source, rule_id) in cfg.pinned_observe else ""
+            ok = "예" if st.eligible_auto_close else "아니오 (" + ", ".join(st.reasons) + ")"
+            print(f"{source}  {rule_id}  {st.mode}{pinned}  {st.n_labeled}  {_fmt(st.agreement_3class)}  "
+                  f"{_fmt(st.fp_precision)}  {st.missed_tp}  {ok}")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_modes_set(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    store, modes = _rule_modes(cfg)
+    try:
+        before = modes.set_mode(args.source, args.rule_id, args.mode, args.actor, datetime.now(timezone.utc),
+                                force=args.force, reason=args.reason)
+    finally:
+        store.close()
+    print(f"{args.source}:{args.rule_id} {before} → {args.mode}")
+    return 0
+
+
+def cmd_modes_history(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    store = open_store(cfg.service)
+    try:
+        for a in store.list_audit(args.limit):
+            rule = f"{a['source']}:{a['rule_id']}" if a["source"] else "-"
+            print(f"{a['at'].isoformat()}  {a['actor']}  {a['action']}  {rule}  "
+                  f"{json.dumps(a['detail'], ensure_ascii=False)}")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_feedback_import(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    store, modes = _rule_modes(cfg)
+    try:
+        r = import_feedback_csv(Path(args.csv), store, modes, datetime.now(timezone.utc),
+                                default_source=args.source)
+    finally:
+        store.close()
+    print(f"피드백 {r.n}건 (판정과 연결 {r.matched}건, 정탐 누락 {r.missed_tp}건, 강등 {r.demoted}건)")
+    return 0
+
+
+def _default_actor() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001 - 사용자 이름을 못 얻는 환경
+        return "unknown"
+
+
 def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="siem-with-llm", description="SIEM 이벤트를 로컬 LLM으로 정탐/오탐 판단")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -174,6 +256,37 @@ def _parser() -> argparse.ArgumentParser:
     e.add_argument("--seed", type=int, default=0)
     e.add_argument("--verbose", action="store_true", help="알림별 판정과 질문별 확률도 출력")
     e.set_defaults(func=cmd_eval)
+
+    sv = sub.add_parser("serve", help="판정 서비스 실행: 수신 API로 이벤트를 받아 큐에서 판정")
+    sv.add_argument("--config", required=True)
+    sv.set_defaults(func=cmd_serve)
+
+    m = sub.add_parser("modes", help="룰별 모드(observe, prioritize, auto_close) 관리")
+    msub = m.add_subparsers(dest="modes_command", required=True)
+    ml = msub.add_parser("list", help="룰마다 모드와 피드백 통계")
+    ml.add_argument("--config", required=True)
+    ml.set_defaults(func=cmd_modes_list)
+    ms = msub.add_parser("set", help="룰의 모드 바꾸기 (감사 로그에 남음)")
+    ms.add_argument("--config", required=True)
+    ms.add_argument("source")
+    ms.add_argument("rule_id")
+    ms.add_argument("mode", choices=MODES)
+    ms.add_argument("--force", action="store_true", help="auto_close 기준 미달이어도 올림 (--reason 필수)")
+    ms.add_argument("--reason", help="바꾸는 이유")
+    ms.add_argument("--actor", default=_default_actor(), help="바꾸는 사람 (기본: 현재 사용자)")
+    ms.set_defaults(func=cmd_modes_set)
+    mh = msub.add_parser("history", help="모드 변경 기록 (최신순)")
+    mh.add_argument("--config", required=True)
+    mh.add_argument("--limit", type=int, default=20)
+    mh.set_defaults(func=cmd_modes_history)
+
+    f = sub.add_parser("feedback", help="분석가 피드백(정답 라벨)")
+    fsub = f.add_subparsers(dest="feedback_command", required=True)
+    fi = fsub.add_parser("import", help="CSV 가져오기 (열: event_id, label, 선택 source, analyst)")
+    fi.add_argument("--config", required=True)
+    fi.add_argument("csv")
+    fi.add_argument("--source", help="CSV에 source 열이 없을 때 쓸 source")
+    fi.set_defaults(func=cmd_feedback_import)
     return ap
 
 

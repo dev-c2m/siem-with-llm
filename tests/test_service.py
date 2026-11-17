@@ -1,0 +1,82 @@
+import json
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from siem_with_llm.cli import main
+from siem_with_llm.config import load_config
+from siem_with_llm.service import Service
+from siem_with_llm.store import JudgmentRecord, Store
+
+ROOT = Path(__file__).parents[1]
+KEY = "test-ingest-key-0123456789"
+
+
+def write_cfg(tmp_path, llm_url, host="127.0.0.1"):
+    text = (f"llm: {{base_url: '{llm_url}', concurrency: 2, timeout_s: 5}}\n"
+            f"question_pack: '{(ROOT / 'question_packs' / 'web.yaml').as_posix()}'\n"
+            f"mapping: '{(ROOT / 'mappings' / 'generic.yaml').as_posix()}'\n"
+            f"service: {{host: '{host}', port: 0, db_path: s.db}}\n"
+            "outputs: [{type: jsonl, path: out/j.jsonl}]\n"
+            "promotion: {min_samples: 2}\n")
+    p = tmp_path / "cfg.yaml"
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def post(addr, path, body):
+    req = urllib.request.Request(f"http://{addr[0]}:{addr[1]}{path}", data=json.dumps(body).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {KEY}"})
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
+
+
+def test_service_end_to_end(tmp_path, llm_stub):
+    cfg = load_config(write_cfg(tmp_path, llm_stub.url), env={})
+    svc = Service(cfg, env={"SIEM_WITH_LLM_INGEST_KEY": KEY})
+    svc.start()
+    try:
+        events = [{"id": f"e{i}", "rule_id": "31103", "src_ip": "203.0.113.5"} for i in range(2)]
+        assert post(svc.address, "/v1/events/generic", events).status == 202
+        out = tmp_path / "out" / "j.jsonl"
+        for _ in range(100):
+            if out.exists() and len(out.read_text(encoding="utf-8").splitlines()) == 2:
+                break
+            time.sleep(0.05)
+        recs = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        assert {r["event_id"] for r in recs} == {"e0", "e1"} and svc.store.pending_count() == 0
+    finally:
+        svc.stop()
+    n_requests = len(llm_stub.requests)
+    svc2 = Service(cfg, env={"SIEM_WITH_LLM_INGEST_KEY": KEY})
+    svc2.start()
+    time.sleep(0.3)
+    svc2.stop()
+    assert len(llm_stub.requests) == n_requests  # 재시작해도 다시 판정하지 않음
+
+
+def test_cli_modes_and_feedback(tmp_path, llm_stub, capsys):
+    cfgp = write_cfg(tmp_path, llm_stub.url)
+    s = Store(tmp_path / "s.db")
+    t0 = datetime(2026, 11, 18, tzinfo=timezone.utc)
+    for e in ("e1", "e2"):
+        s.save_judgment(JudgmentRecord("generic", e, "1", "fp", 0.99, "none", 0, "observe", {}, "fake", 1.0, t0))
+    s.close()
+    assert main(["modes", "set", "--config", str(cfgp), "generic", "1", "prioritize", "--actor", "analyst1"]) == 0
+    assert main(["modes", "set", "--config", str(cfgp), "generic", "1", "auto_close", "--actor", "analyst1"]) == 2
+    assert "표본 0/2" in capsys.readouterr().err
+    csvp = tmp_path / "fb.csv"
+    csvp.write_text("event_id,label\ne1,fp\ne2,fp\n", encoding="utf-8")
+    assert main(["feedback", "import", "--config", str(cfgp), str(csvp), "--source", "generic"]) == 0
+    assert "피드백 2건" in capsys.readouterr().out
+    assert main(["modes", "set", "--config", str(cfgp), "generic", "1", "auto_close", "--actor", "analyst1"]) == 0
+    assert main(["modes", "list", "--config", str(cfgp)]) == 0
+    listing = capsys.readouterr().out
+    assert "generic" in listing and "auto_close" in listing
+    assert main(["modes", "history", "--config", str(cfgp)]) == 0 and "set_mode" in capsys.readouterr().out
+
+
+def test_serve_refuses_remote_without_key(tmp_path, llm_stub, capsys, monkeypatch):
+    monkeypatch.delenv("SIEM_WITH_LLM_INGEST_KEY", raising=False)
+    assert main(["serve", "--config", str(write_cfg(tmp_path, llm_stub.url, host="0.0.0.0"))]) == 2
+    assert "API 키" in capsys.readouterr().err
