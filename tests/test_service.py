@@ -80,3 +80,11 @@ def test_serve_refuses_remote_without_key(tmp_path, llm_stub, capsys, monkeypatc
     monkeypatch.delenv("SIEM_WITH_LLM_INGEST_KEY", raising=False)
     assert main(["serve", "--config", str(write_cfg(tmp_path, llm_stub.url, host="0.0.0.0"))]) == 2
     assert "API key" in capsys.readouterr().err
+
+
+def test_cli_reports_database_errors(tmp_path, llm_stub, capsys):
+    cfgp = write_cfg(tmp_path, llm_stub.url)
+    (tmp_path / "s.db").write_bytes(b"this is not a sqlite database" * 100)
+    assert main(["modes", "list", "--config", str(cfgp)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and "Traceback" not in err

@@ -13,6 +13,7 @@ import argparse
 import getpass
 import json
 import logging
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -306,6 +307,9 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (ConfigError, MappingError, PackError, InputError, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
+        return 2
+    except sqlite3.Error as e:
+        print(f"error: database: {e}", file=sys.stderr)
         return 2
 
 
