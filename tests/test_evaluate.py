@@ -1,4 +1,6 @@
-from siem_with_llm.evaluate import evaluate
+import pytest
+
+from siem_with_llm.evaluate import evaluate, is_missed_tp
 from siem_with_llm.models import Alert, Decision, Enrichment, Judgment
 
 
@@ -27,3 +29,12 @@ def test_all_escalated_gives_none():
     r = evaluate([J("1", "uncertain", 10)], {"1": "fp"})
     assert r.accuracy_3class is None and r.accuracy_2class is None and r.fp_precision is None
     assert evaluate([], {}).n == 0
+
+
+@pytest.mark.parametrize("verdict,label,missed", [
+    ("fp", "tp_failed", True), ("fp", "tp_success", True), ("tp_failed", "tp_success", True),
+    ("uncertain", "tp_success", False), ("blocked_partner_suspect", "tp_failed", False),
+    ("unjudged", "tp_success", False), ("tp_success_suspect", "fp", False), ("fp", "fp", False),
+])
+def test_is_missed_tp(verdict, label, missed):
+    assert is_missed_tp(verdict, label) is missed

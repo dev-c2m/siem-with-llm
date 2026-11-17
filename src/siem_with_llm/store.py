@@ -40,6 +40,30 @@ CREATE TABLE IF NOT EXISTS judgments (
     PRIMARY KEY (source, event_id)
 );
 CREATE INDEX IF NOT EXISTS judgments_rule ON judgments (source, rule_id);
+CREATE TABLE IF NOT EXISTS rule_modes (
+    source TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source, rule_id)
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    source TEXT,
+    rule_id TEXT,
+    detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feedback (
+    source TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    analyst TEXT,
+    received_at TEXT NOT NULL,
+    PRIMARY KEY (source, event_id)
+);
 """
 
 
@@ -154,3 +178,51 @@ class Store:
         return JudgmentRecord(r["source"], r["event_id"], r["rule_id"], r["verdict"], r["confidence"],
                               r["ai_action"], r["risk_score"], r["mode"], json.loads(r["probs"]), r["model"],
                               r["latency_ms"], datetime.fromisoformat(r["judged_at"]))
+
+    # ---- 룰별 모드 ----
+
+    def get_mode(self, source: str, rule_id: str) -> str | None:
+        rows = self._query("SELECT mode FROM rule_modes WHERE source = ? AND rule_id = ?", (source, rule_id))
+        return rows[0]["mode"] if rows else None
+
+    def set_mode_row(self, source: str, rule_id: str, mode: str, at: datetime) -> None:
+        self._tx(lambda db: db.execute(
+            "INSERT OR REPLACE INTO rule_modes (source, rule_id, mode, updated_at) VALUES (?, ?, ?, ?)",
+            (source, rule_id, mode, at.isoformat())))
+
+    def list_rules(self) -> list[tuple[str, str]]:
+        rows = self._query(
+            "SELECT source, rule_id FROM rule_modes UNION SELECT source, rule_id FROM judgments "
+            "ORDER BY source, rule_id")
+        return [(r["source"], r["rule_id"]) for r in rows]
+
+    # ---- 감사 로그 ----
+
+    def add_audit(self, at: datetime, actor: str, action: str, source: str | None, rule_id: str | None,
+                  detail: dict) -> None:
+        self._tx(lambda db: db.execute(
+            "INSERT INTO audit_log (at, actor, action, source, rule_id, detail) VALUES (?, ?, ?, ?, ?, ?)",
+            (at.isoformat(), actor, action, source, rule_id, json.dumps(detail, ensure_ascii=False))))
+
+    def list_audit(self, limit: int = 50) -> list[dict]:
+        rows = self._query(
+            "SELECT at, actor, action, source, rule_id, detail FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
+        return [{"at": datetime.fromisoformat(r["at"]), "actor": r["actor"], "action": r["action"],
+                 "source": r["source"], "rule_id": r["rule_id"], "detail": json.loads(r["detail"])} for r in rows]
+
+    # ---- 피드백 ----
+
+    def upsert_feedback(self, source: str, event_id: str, label: str, analyst: str | None, at: datetime) -> None:
+        self._tx(lambda db: db.execute(
+            "INSERT OR REPLACE INTO feedback (source, event_id, label, analyst, received_at) VALUES (?, ?, ?, ?, ?)",
+            (source, event_id, label, analyst, at.isoformat())))
+
+    def feedback_count(self) -> int:
+        return self._query("SELECT COUNT(*) FROM feedback")[0][0]
+
+    def labeled_pairs(self, source: str, rule_id: str) -> list[tuple[str, str]]:
+        rows = self._query(
+            "SELECT j.verdict, f.label FROM judgments j JOIN feedback f "
+            "ON j.source = f.source AND j.event_id = f.event_id "
+            "WHERE j.source = ? AND j.rule_id = ? ORDER BY j.event_id", (source, rule_id))
+        return [(r["verdict"], r["label"]) for r in rows]

@@ -46,6 +46,11 @@ def _group(label: str) -> str:
     return "tp" if label.startswith("tp_") else label
 
 
+def is_missed_tp(verdict: str, label: str) -> bool:
+    """정탐을 놓친 판정인가: 공격을 오탐으로, 성공한 공격을 실패로 본 경우."""
+    return (verdict == "fp" and label.startswith("tp_")) or (label == "tp_success" and verdict == "tp_failed")
+
+
 def evaluate(judgments: Sequence[Judgment], labels: Mapping[str, str]) -> EvalReport:
     confusion: dict[str, dict[str, int]] = {}
     judged = correct3 = correct2 = n_escalated = 0
@@ -66,7 +71,7 @@ def evaluate(judgments: Sequence[Judgment], labels: Mapping[str, str]) -> EvalRe
         if verdict == "fp":
             fp_total += 1
             fp_correct += label == "fp"
-        if (verdict == "fp" and label.startswith("tp_")) or (label == "tp_success" and verdict == "tp_failed"):
+        if is_missed_tp(verdict, label):
             missed.append(eid)
     n = len(judgments)
     lat = [j.latency_ms for j in judgments]
