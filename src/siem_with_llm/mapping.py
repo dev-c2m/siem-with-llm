@@ -73,10 +73,16 @@ def _get(raw: dict, path: str) -> Any:
 def _to_int(v: Any) -> int | None:
     if v is None or isinstance(v, bool):
         return None
+    s = str(v).strip()
     try:
-        return int(str(v).strip())
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        f = float(s)  # some SIEMs export integers as 1234.0
     except ValueError:
         return None
+    return int(f) if f.is_integer() else None
 
 
 def _to_datetime(v: Any) -> datetime | None:

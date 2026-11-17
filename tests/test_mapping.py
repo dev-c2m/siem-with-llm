@@ -31,6 +31,12 @@ def test_coercion_and_missing():
     assert a.timestamp.tzinfo is not None and a.timestamp.hour == 1
 
 
+def test_integral_floats_are_ints():
+    m = load_mapping(GENERIC)
+    a = normalize({"id": "a3", "rule_id": "1", "resp_bytes": 1234.0, "status": "200.0", "level": 7.5}, m)
+    assert (a.resp_bytes, a.status, a.level) == (1234, 200, None)
+
+
 def test_bad_mapping_file_raises(tmp_path):
     p = tmp_path / "bad.yaml"
     p.write_text("name: x\nsource_siem: x\nevent_id: id\nfields:\n  rule_id: r\n  src_addr: s\n",
