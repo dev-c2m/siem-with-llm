@@ -37,6 +37,16 @@ class Alert:
 
 
 @dataclass(frozen=True)
+class ProbeResult:
+    """Yes/No 질문 하나에 대한 LLM 답. p_yes가 None이면 판단 불가."""
+
+    p_yes: float | None  # P(Yes) / (P(Yes) + P(No))
+    coverage: float  # 상위 후보 중 Yes·No가 차지한 확률 합. 낮으면 모델이 엉뚱한 답을 하려던 것
+    latency_ms: float
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class Enrichment:
     """원본에 없는 판단 근거. SIEM 밖에서 계산한다."""
 

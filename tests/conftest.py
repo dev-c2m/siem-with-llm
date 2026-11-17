@@ -1,0 +1,59 @@
+"""테스트 공용 픽스처. llm_stub: OpenAI 호환 API 흉내를 내는 로컬 HTTP 서버 (GPU 없이 테스트)."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+DEFAULT_BODY = json.dumps({"choices": [{"message": {"content": "Yes"}, "logprobs": {"content": [
+    {"top_logprobs": [{"token": "Yes", "logprob": -0.1}, {"token": "No", "logprob": -2.4}]}]}}]}).encode()
+
+
+class LLMStub:
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.headers: list[dict] = []
+        self._handler = lambda req: (200, DEFAULT_BODY)
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                try:
+                    req = json.loads(body)
+                except ValueError:
+                    req = {"_raw": body.decode("utf-8", "replace")}
+                stub.requests.append(req)
+                stub.headers.append(dict(self.headers))
+                status, out = stub._handler(req)
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def set_handler(self, fn) -> None:
+        self._handler = fn
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@pytest.fixture
+def llm_stub():
+    stub = LLMStub()
+    yield stub
+    stub.close()

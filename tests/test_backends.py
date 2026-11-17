@@ -1,0 +1,78 @@
+import json
+import math
+import time
+
+from siem_with_llm.backends.fake import FakeBackend
+from siem_with_llm.backends.openai_compat import OpenAICompatBackend
+
+MSGS = [{"role": "user", "content": "q"}]
+
+
+def tl(*pairs):
+    return json.dumps({"choices": [{"message": {"content": pairs[0][0]}, "logprobs": {"content": [
+        {"top_logprobs": [{"token": t, "logprob": lp} for t, lp in pairs]}]}}]}).encode()
+
+
+def test_request_body_and_probability(llm_stub):
+    b = OpenAICompatBackend(llm_stub.url, model="m", api_key="k")
+    r = b.probe(MSGS)
+    expected = math.exp(-0.1) / (math.exp(-0.1) + math.exp(-2.4))
+    assert abs(r.p_yes - expected) < 1e-9 and r.error is None
+    assert abs(r.coverage - (math.exp(-0.1) + math.exp(-2.4))) < 1e-9
+    req = llm_stub.requests[0]
+    assert req["max_tokens"] == 1 and req["temperature"] == 0 and req["logprobs"] is True
+    assert req["top_logprobs"] == 20 and req["chat_template_kwargs"] == {"enable_thinking": False}
+    assert req["model"] == "m" and req["messages"] == MSGS
+    assert llm_stub.headers[0]["Authorization"] == "Bearer k"
+
+
+def test_no_api_key_no_auth_header(llm_stub):
+    b = OpenAICompatBackend(llm_stub.url)
+    b.probe(MSGS)
+    assert "Authorization" not in llm_stub.headers[0] and "model" not in llm_stub.requests[0]
+    assert b.model_name == "unknown"
+
+
+def test_token_variants_and_missing(llm_stub):
+    b = OpenAICompatBackend(llm_stub.url)
+    llm_stub.set_handler(lambda req: (200, tl((" Yes", -0.5), ("YES.", -1.0), ("no", -3.0))))
+    r = b.probe(MSGS)
+    py, pn = math.exp(-0.5) + math.exp(-1.0), math.exp(-3.0)
+    assert abs(r.p_yes - py / (py + pn)) < 1e-9
+    llm_stub.set_handler(lambda req: (200, tl(("Sure", -0.01), ("I", -5.0))))
+    r = b.probe(MSGS)
+    assert r.p_yes is None and r.coverage == 0.0 and "yes/no" in r.error
+
+
+def test_server_errors_become_invalid_probe(llm_stub):
+    b = OpenAICompatBackend(llm_stub.url, timeout_s=0.5)
+    llm_stub.set_handler(lambda req: (500, b"boom"))
+    r = b.probe(MSGS)
+    assert r.p_yes is None and "500" in r.error
+    llm_stub.set_handler(lambda req: (200, b"not json"))
+    assert b.probe(MSGS).p_yes is None
+    llm_stub.set_handler(lambda req: (200, b'{"choices": []}'))
+    assert b.probe(MSGS).p_yes is None
+    dead = OpenAICompatBackend("http://127.0.0.1:9", timeout_s=0.5)
+    r = dead.probe(MSGS)
+    assert r.p_yes is None and r.error
+
+
+def test_slow_server_times_out(llm_stub):
+    def slow(req):
+        time.sleep(1.0)
+        return 200, tl(("Yes", -0.1))
+
+    llm_stub.set_handler(slow)
+    r = OpenAICompatBackend(llm_stub.url, timeout_s=0.2).probe(MSGS)
+    assert r.p_yes is None and r.error and r.latency_ms < 900
+
+
+def test_fake_backend():
+    assert FakeBackend(lambda m: 0.8).probe(MSGS).p_yes == 0.8
+
+    def boom(m):
+        raise RuntimeError("down")
+
+    r = FakeBackend(boom).probe(MSGS)
+    assert r.p_yes is None and r.error == "down"
