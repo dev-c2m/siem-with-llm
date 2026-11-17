@@ -1,0 +1,111 @@
+import json
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from siem_with_llm.api import ServiceApp, make_http_server
+from siem_with_llm.mapping import load_mapping
+from siem_with_llm.metrics import Counters
+from siem_with_llm.modes import PromotionConfig, RuleModes
+from siem_with_llm.store import JudgmentRecord, Store
+
+ROOT = Path(__file__).parents[1]
+T0 = datetime(2026, 11, 18, tzinfo=timezone.utc)
+KEY = "test-ingest-key-0123456789"
+
+
+def make(tmp_path, **kw):
+    s = Store(tmp_path / "s.db")
+    m = RuleModes(s, PromotionConfig(min_samples=1))
+    app = ServiceApp(s, {"generic": load_mapping(ROOT / "mappings" / "generic.yaml")}, m, Counters(), KEY,
+                     now=lambda: T0, **kw)
+    return app, s, m
+
+
+def call(app, method, path, body=None, key=KEY, header="Authorization"):
+    headers = {}
+    if key:
+        headers[header] = f"Bearer {key}" if header == "Authorization" else key
+    raw = body if isinstance(body, bytes) else (json.dumps(body).encode() if body is not None else b"")
+    status, ctype, out = app.handle(method, path, headers, raw)
+    return status, (json.loads(out) if ctype.startswith("application/json") else out.decode())
+
+
+EV = {"id": "e1", "rule_id": "31103", "src_ip": "203.0.113.5"}
+
+
+def test_healthz_and_auth(tmp_path):
+    app, _, _ = make(tmp_path)
+    assert call(app, "GET", "/healthz", key=None) == (200, {"status": "ok", "pending": 0})
+    assert call(app, "POST", "/v1/events/generic", EV, key=None)[0] == 401
+    assert call(app, "POST", "/v1/events/generic", EV, key="wrong")[0] == 401
+    assert call(app, "POST", "/v1/events/generic", EV, header="X-API-Key")[0] == 202
+
+
+def test_events_accepts_object_list_and_duplicates(tmp_path):
+    app, s, _ = make(tmp_path)
+    assert call(app, "POST", "/v1/events/generic", EV)[1] == {"accepted": 1, "duplicates": 0, "rejected": []}
+    st, out = call(app, "POST", "/v1/events/generic", [EV, dict(EV, id="e2"), {"id": "e3"}])
+    assert st == 202 and (out["accepted"], out["duplicates"]) == (1, 1)
+    assert out["rejected"][0]["index"] == 2 and "rule_id" in out["rejected"][0]["error"]
+    assert s.pending_count() == 2 and app.counters.duplicates == 1
+
+
+def test_bad_requests(tmp_path):
+    app, s, _ = make(tmp_path, max_body_bytes=200)
+    assert call(app, "POST", "/v1/events/unknown", EV)[0] == 404
+    assert call(app, "POST", "/v1/events/generic", b"not json")[0] == 400
+    assert call(app, "POST", "/v1/events/generic", b'"just a string"')[0] == 400
+    assert call(app, "POST", "/v1/events/generic", [{"id": "x"}])[0] == 400
+    assert call(app, "POST", "/v1/events/generic", b"x" * 201)[0] == 413
+    assert call(app, "GET", "/v1/events/generic")[0] == 405 and call(app, "GET", "/nope")[0] == 404
+    assert s.pending_count() == 0
+
+
+def test_queue_full(tmp_path):
+    app, s, _ = make(tmp_path, max_queue=1)
+    call(app, "POST", "/v1/events/generic", EV)
+    st, out = call(app, "POST", "/v1/events/generic", [dict(EV, id="e2"), dict(EV, id="e3")])
+    assert st == 503 and out == {"error": "queue full"} and app.counters.ingest_rejected == 2
+
+
+def test_feedback_and_judgment_lookup(tmp_path):
+    app, s, m = make(tmp_path)
+    m.set_mode("generic", "1", "auto_close", "analyst1", T0, force=True, reason="test")
+    s.save_judgment(JudgmentRecord("generic", "a/1", "1", "fp", 0.99, "auto_close", 0, "auto_close", {}, "fake", 1.0, T0))
+    assert call(app, "POST", "/v1/feedback", [{"source": "generic", "event_id": "a/1", "label": "bad"}])[0] == 400
+    st, out = call(app, "POST", "/v1/feedback", {"source": "generic", "event_id": "a/1", "label": "tp_success"})
+    assert st == 200 and out == {"recorded": 1, "missed_tp": 1, "demoted": ["generic:1"]}
+    st, rec = call(app, "GET", "/v1/judgments/generic/a%2F1")
+    assert st == 200 and rec["verdict"] == "fp" and call(app, "GET", "/v1/judgments/generic/none")[0] == 404
+    st, text = call(app, "GET", "/metrics")
+    assert st == 200 and "siem_with_llm_queue_pending 0" in text
+
+
+def test_real_socket_and_500(tmp_path):
+    app, s, _ = make(tmp_path)
+    srv = make_http_server(app, "127.0.0.1", 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(base + "/v1/events/generic", data=json.dumps(EV).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"})
+    assert opener.open(req, timeout=5).status == 202
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    s.enqueue = boom
+    req2 = urllib.request.Request(base + "/v1/events/generic", data=json.dumps(dict(EV, id="z")).encode(),
+                                  method="POST", headers={"Authorization": f"Bearer {KEY}"})
+    try:
+        opener.open(req2, timeout=5)
+        assert False
+    except urllib.error.HTTPError as e:
+        assert e.code == 500
+    assert opener.open(base + "/healthz", timeout=5).status == 200
+    srv.shutdown()
+    srv.server_close()

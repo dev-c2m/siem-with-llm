@@ -1,0 +1,218 @@
+"""수신 API: 이벤트 받기, 피드백, 판정 조회, 지표.
+
+요청 처리(ServiceApp.handle)는 HTTP 서버와 분리해 두어 소켓 없이도 테스트할 수 있다.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+from collections.abc import Callable, Mapping as MappingABC
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
+
+from .feedback import record_feedback
+from .mapping import Mapping, normalize
+from .metrics import Counters, render_prometheus
+from .models import LABELS
+from .modes import RuleModes
+from .outputs import output_record
+from .store import Store
+
+log = logging.getLogger(__name__)
+
+JSON = "application/json; charset=utf-8"
+PROM = "text/plain; version=0.0.4; charset=utf-8"
+
+Response = tuple[int, str, bytes]
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _json(status: int, obj) -> Response:
+    return status, JSON, json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+class _BadRequest(Exception):
+    pass
+
+
+def _parse_body(body: bytes) -> list:
+    """본문은 JSON 객체 하나 또는 목록. 항상 목록으로 돌려준다."""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise _BadRequest(f"JSON이 아님: {type(e).__name__}") from e
+    if isinstance(data, dict):
+        return [data]
+    if isinstance(data, list):
+        return data
+    raise _BadRequest("본문은 JSON 객체 또는 목록이어야 함")
+
+
+class ServiceApp:
+    def __init__(self, store: Store, mappings: dict[str, Mapping], modes: RuleModes, counters: Counters,
+                 api_key: str | None, max_body_bytes: int = 1_000_000, max_queue: int = 10000,
+                 now: Callable[[], datetime] = _utcnow):
+        self.store = store
+        self.mappings = mappings
+        self.modes = modes
+        self.counters = counters
+        self.api_key = api_key
+        self.max_body_bytes = max_body_bytes
+        self.max_queue = max_queue
+        self.now = now
+
+    # ---- 공통 ----
+
+    def _authorized(self, headers: dict[str, str]) -> bool:
+        if not self.api_key:
+            return True
+        given = headers.get("x-api-key")
+        auth = headers.get("authorization", "")
+        if given is None and auth[:7].lower() == "bearer ":
+            given = auth[7:].strip()
+        if not given:
+            return False
+        return hmac.compare_digest(given.encode("utf-8"), self.api_key.encode("utf-8"))
+
+    def handle(self, method: str, path: str, headers: MappingABC[str, str], body: bytes) -> Response:
+        try:
+            return self._handle(method.upper(), path, {k.lower(): v for k, v in headers.items()}, body)
+        except _BadRequest as e:
+            return _json(400, {"error": str(e)})
+        except Exception:  # noqa: BLE001 - 어떤 오류도 서버를 멈추지 않는다
+            log.exception("요청 처리 중 오류: %s %s", method, path.split("?", 1)[0])
+            return _json(500, {"error": "internal error"})
+
+    def _handle(self, method: str, path: str, headers: dict[str, str], body: bytes) -> Response:
+        parts = [unquote(p) for p in path.split("?", 1)[0].strip("/").split("/")]
+
+        if parts == ["healthz"]:
+            if method != "GET":
+                return _json(405, {"error": "method not allowed"})
+            return _json(200, {"status": "ok", "pending": self.store.pending_count()})
+
+        if not self._authorized(headers):
+            return _json(401, {"error": "unauthorized"})
+        if len(body) > self.max_body_bytes:
+            return _json(413, {"error": "body too large"})
+
+        if len(parts) == 3 and parts[:2] == ["v1", "events"]:
+            return self._events(parts[2], body) if method == "POST" else _json(405, {"error": "method not allowed"})
+        if parts == ["v1", "feedback"]:
+            return self._feedback(body) if method == "POST" else _json(405, {"error": "method not allowed"})
+        if len(parts) == 4 and parts[:2] == ["v1", "judgments"]:
+            if method != "GET":
+                return _json(405, {"error": "method not allowed"})
+            rec = self.store.get_judgment(parts[2], parts[3])
+            return _json(200, output_record(rec)) if rec else _json(404, {"error": "not found"})
+        if parts == ["metrics"]:
+            if method != "GET":
+                return _json(405, {"error": "method not allowed"})
+            return 200, PROM, render_prometheus(self.counters, self.store.pending_count()).encode("utf-8")
+        return _json(404, {"error": "not found"})
+
+    # ---- 이벤트 수신 ----
+
+    def _events(self, source: str, body: bytes) -> Response:
+        mapping = self.mappings.get(source)
+        if mapping is None:
+            return _json(404, {"error": f"unknown source: {source}"})
+        items = _parse_body(body)
+        if self.store.pending_count() >= self.max_queue:
+            self.counters.add("ingest_rejected", len(items))
+            return _json(503, {"error": "queue full"})
+        accepted = duplicates = 0
+        rejected: list[dict] = []
+        received_at = self.now()
+        for i, raw in enumerate(items):
+            if not isinstance(raw, dict):
+                rejected.append({"index": i, "error": "JSON 객체가 아님"})
+                continue
+            try:
+                alert = normalize(raw, mapping)
+            except (ValueError, TypeError) as e:
+                rejected.append({"index": i, "error": str(e)})
+                continue
+            if self.store.enqueue(source, alert.event_id, alert.rule_id, raw, received_at):
+                accepted += 1
+            else:
+                duplicates += 1
+        self.counters.add("accepted", accepted)
+        self.counters.add("duplicates", duplicates)
+        self.counters.add("ingest_rejected", len(rejected))
+        out = {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
+        return _json(400 if items and len(rejected) == len(items) else 202, out)
+
+    # ---- 피드백 ----
+
+    def _feedback(self, body: bytes) -> Response:
+        items = _parse_body(body)
+        checked: list[tuple[str, str, str, str | None]] = []
+        for i, it in enumerate(items):
+            if not isinstance(it, dict):
+                return _json(400, {"error": "JSON 객체가 아님", "index": i})
+            source, event_id, label, analyst = it.get("source"), it.get("event_id"), it.get("label"), it.get("analyst")
+            if not isinstance(source, str) or not source or not isinstance(event_id, str) or not event_id:
+                return _json(400, {"error": "source와 event_id는 비어 있지 않은 문자열이어야 함", "index": i})
+            if label not in LABELS:
+                return _json(400, {"error": f"label은 {', '.join(LABELS)} 중 하나", "index": i})
+            if analyst is not None and not isinstance(analyst, str):
+                return _json(400, {"error": "analyst는 문자열이어야 함", "index": i})
+            checked.append((source, event_id, label, analyst))
+
+        now = self.now()
+        missed = 0
+        demoted: list[str] = []
+        for source, event_id, label, analyst in checked:
+            r = record_feedback(self.store, self.modes, source, event_id, label, analyst, now)
+            missed += r.missed_tp
+            if r.demoted:
+                rec = self.store.get_judgment(source, event_id)
+                demoted.append(f"{source}:{rec.rule_id if rec else '?'}")
+        return _json(200, {"recorded": len(checked), "missed_tp": missed, "demoted": demoted})
+
+
+def make_http_server(app: ServiceApp, host: str, port: int) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 30  # 느리게 보내는 클라이언트가 스레드를 오래 잡지 못하게
+
+        def _serve(self) -> None:
+            length_header = self.headers.get("Content-Length")
+            try:
+                length = int(length_header) if length_header else 0
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                self._send(*_json(400, {"error": "Content-Length가 잘못됨"}), close=True)
+                return
+            if length > app.max_body_bytes:
+                self._send(*_json(413, {"error": "body too large"}), close=True)  # 본문은 읽지 않는다
+                return
+            body = self.rfile.read(length) if length else b""
+            self._send(*app.handle(self.command, self.path, dict(self.headers.items()), body))
+
+        def _send(self, status: int, ctype: str, payload: bytes, close: bool = False) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _serve
+
+        def log_message(self, format, *args):  # noqa: A002 - 요청 로그는 남기지 않는다
+            pass
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.daemon_threads = True
+    return srv
