@@ -109,3 +109,12 @@ def test_real_socket_and_500(tmp_path):
     assert opener.open(base + "/healthz", timeout=5).status == 200
     srv.shutdown()
     srv.server_close()
+
+
+def test_lone_surrogate_does_not_break_batch(tmp_path):
+    app, s, _ = make(tmp_path)
+    body = (rb'[{"id": "e1", "rule_id": "1", "url": "/a\ud800"}, {"id": "e2\ud800", "rule_id": "1"},'
+            b' {"id": "e3", "rule_id": "1"}]')
+    st, out = call(app, "POST", "/v1/events/generic", body)
+    assert st == 202 and out["accepted"] == 2 and [r["index"] for r in out["rejected"]] == [1]
+    assert s.raw_of("generic", "e1")["url"] == "/a\ud800"

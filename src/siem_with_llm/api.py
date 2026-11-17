@@ -139,6 +139,12 @@ class ServiceApp:
             except (ValueError, TypeError) as e:
                 rejected.append({"index": i, "error": str(e)})
                 continue
+            try:
+                alert.event_id.encode("utf-8")
+                alert.rule_id.encode("utf-8")
+            except UnicodeEncodeError:
+                rejected.append({"index": i, "error": "event_id 또는 rule_id에 잘못된 유니코드(짝 없는 서로게이트)"})
+                continue
             if self.store.enqueue(source, alert.event_id, alert.rule_id, raw, received_at):
                 accepted += 1
             else:
