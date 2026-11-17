@@ -61,3 +61,15 @@ class Enrichment:
     resp_ratio: float | None  # 응답 크기 / 평소 크기
     src_alert_count: int  # 같은 출발지에서 최근 창 안에 온 알림 수 (이번 알림 포함)
     src_is_partner: bool  # 출발지가 협력사·내부 대역인지
+
+
+@dataclass(frozen=True)
+class Judgment:
+    """알림 하나의 판단 결과 전체."""
+
+    alert: Alert
+    enrichment: Enrichment
+    probes: dict[str, ProbeResult]
+    decision: Decision
+    latency_ms: float  # 이 알림의 첫 질문 시작 ~ 마지막 질문 끝
+    model: str
