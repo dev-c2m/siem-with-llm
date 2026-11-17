@@ -34,3 +34,12 @@ class Alert:
     device_action: str | None = None
     untrusted_fields: tuple[str, ...] = ()
     raw: dict = field(default_factory=dict, compare=False, hash=False, repr=False)
+
+
+@dataclass(frozen=True)
+class Enrichment:
+    """원본에 없는 판단 근거. SIEM 밖에서 계산한다."""
+
+    resp_ratio: float | None  # 응답 크기 / 평소 크기
+    src_alert_count: int  # 같은 출발지에서 최근 창 안에 온 알림 수 (이번 알림 포함)
+    src_is_partner: bool  # 출발지가 협력사·내부 대역인지

@@ -1,0 +1,49 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from siem_with_llm.enrich import Enricher, load_partner_cidrs
+from siem_with_llm.models import Alert
+
+T0 = datetime(2026, 11, 18, 0, 0, tzinfo=timezone.utc)
+
+
+def alert(eid, src, ts, resp=None, base=None):
+    return Alert(event_id=eid, source_siem="generic", rule_id="1", timestamp=ts, src_ip=src,
+                 resp_bytes=resp, baseline_bytes=base)
+
+
+def test_partner_cidrs(tmp_path):
+    p = tmp_path / "p.txt"
+    p.write_text("# partners\n198.51.100.0/28\n\n192.0.2.5\n", encoding="utf-8")
+    nets = load_partner_cidrs(p)
+    e = Enricher(nets)
+    assert e.enrich(alert("a", "198.51.100.3", T0)).src_is_partner
+    assert e.enrich(alert("b", "192.0.2.5", T0)).src_is_partner
+    assert not e.enrich(alert("c", "203.0.113.1", T0)).src_is_partner
+    assert not e.enrich(alert("d", "not-an-ip", T0)).src_is_partner
+    assert load_partner_cidrs(None) == []
+
+
+def test_invalid_cidr_line_reports_line_number(tmp_path):
+    p = tmp_path / "p.txt"
+    p.write_text("198.51.100.0/28\nnot-an-ip\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="line 2"):
+        load_partner_cidrs(p)
+
+
+def test_src_alert_count_window():
+    e = Enricher([], window_s=300)
+    assert e.enrich(alert("1", "203.0.113.9", T0)).src_alert_count == 1
+    assert e.enrich(alert("2", "203.0.113.9", T0 + timedelta(seconds=100))).src_alert_count == 2
+    # T0는 400초 전이라 빠지고, T0+100은 딱 300초 전이라 남는다
+    assert e.enrich(alert("3", "203.0.113.9", T0 + timedelta(seconds=400))).src_alert_count == 2
+    assert e.enrich(alert("4", "192.0.2.9", T0)).src_alert_count == 1
+    assert e.enrich(alert("5", None, T0)).src_alert_count == 0
+
+
+def test_resp_ratio():
+    e = Enricher([])
+    assert e.enrich(alert("1", None, T0, resp=1000, base=250)).resp_ratio == 4.0
+    assert e.enrich(alert("2", None, T0, resp=1000, base=0)).resp_ratio is None
+    assert e.enrich(alert("3", None, T0, resp=1000)).resp_ratio is None
