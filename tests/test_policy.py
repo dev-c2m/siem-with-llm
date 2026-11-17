@@ -65,6 +65,11 @@ def test_auto_close_only_confident_fp():
     assert decide(P(0.99, 0.0, 0.0), A("blocked"), E, CFG, "auto_close", R()).ai_action == "prioritize"
 
 
+def test_benign_never_overrides_a_likely_attack():
+    d = decide(P(0.99, 0.0, 0.99), A(), E, CFG, "auto_close", R())
+    assert (d.verdict, d.ai_action) == ("uncertain", "prioritize") and d.risk_score >= 50
+
+
 def test_review_sample_rate():
     rng = random.Random(1)
     actions = [decide(P(0.0, 0.0, 0.99), A(), E, CFG, "auto_close", rng).ai_action for _ in range(5000)]

@@ -52,8 +52,10 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
         return "blocked_partner_suspect", a, max(risk, 50)
     if a >= cfg.t_attack and s >= cfg.t_success:  # rule 4
         verdict, conf = "tp_success_suspect", min(a, s)
-    elif a < cfg.t_attack or b >= cfg.t_benign:  # rule 5
+    elif a < cfg.t_attack:  # rule 5
         verdict, conf = "fp", max(1 - a, b)
+    elif b >= cfg.t_benign:  # likely attack and likely benign: contradictory, send to a human
+        return "uncertain", 0.0, max(risk, 50)
     else:  # rule 6
         verdict, conf = "tp_failed", min(a, 1 - s)
     if conf < cfg.min_confidence:  # rule 7
