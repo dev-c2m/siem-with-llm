@@ -42,7 +42,9 @@ def test_eval_cli_writes_report(tmp_path, llm_stub):
     report = tmp_path / "r.json"
     assert main(["eval", "--config", str(write_cfg(tmp_path, llm_stub.url)), "--dataset", str(ds),
                  "--report", str(report)]) == 0
-    assert json.loads(report.read_text(encoding="utf-8"))["n"] == 3
+    rep = json.loads(report.read_text(encoding="utf-8"))
+    assert rep["n"] == 3 and len(rep["results"]) == 3 and rep["elapsed_s"] >= 0
+    assert rep["results"][0]["label"] == "tp_failed" and rep["model"] == "unknown"
 
 
 def test_eval_cli_rejects_bad_label(tmp_path, llm_stub, capsys):

@@ -17,6 +17,7 @@ class LLMStub:
         self.requests: list[dict] = []
         self.headers: list[dict] = []
         self._handler = lambda req: (200, DEFAULT_BODY)
+        self.models_body: bytes | None = None  # GET /v1/models 응답. None이면 404
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -35,6 +36,16 @@ class LLMStub:
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
+
+            def do_GET(self):  # noqa: N802
+                if self.path != "/v1/models" or stub.models_body is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(stub.models_body)))
+                self.end_headers()
+                self.wfile.write(stub.models_body)
 
             def log_message(self, *args):
                 pass

@@ -10,6 +10,7 @@ import argparse
 import json
 import random
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
@@ -51,6 +52,7 @@ def _build_judge(cfg: Config, seed: int | None) -> tuple[Judge, object]:
     pack = load_pack(cfg.question_pack)
     backend = OpenAICompatBackend(cfg.llm.base_url, model=cfg.llm.model, api_key=cfg.llm.api_key(),
                                   timeout_s=float(cfg.llm.timeout_s), top_logprobs=int(cfg.llm.top_logprobs))
+    backend.discover_model_name()
     enricher = Enricher(load_partner_cidrs(cfg.partner_cidrs_file), window_s=cfg.src_window_s)
     rng = random.Random(seed)
     return Judge(pack, backend, enricher, cfg.policy, concurrency=int(cfg.llm.concurrency), rng=rng), mapping
@@ -95,14 +97,17 @@ def _fmt(v: float | None, pct: bool = True) -> str:
     return f"{v * 100:.1f}%" if pct else f"{v:.0f}"
 
 
-def _print_report(r: EvalReport, dataset: Path, model: str) -> None:
+def _print_report(r: EvalReport, dataset: Path, model: str, elapsed_s: float, concurrency: int) -> None:
     print(f"데이터셋: {dataset.name}  모델: {model}  알림 {r.n}건")
+    rate = f"초당 {r.n / elapsed_s:.1f}건" if elapsed_s > 0 else "-"
+    print(f"  전체 처리 시간                 {elapsed_s:.2f}초 ({rate})")
     print(f"  정확도(3분류, 사람 확인 제외)  {_fmt(r.accuracy_3class)}")
     print(f"  정확도(정탐/오탐)              {_fmt(r.accuracy_2class)}")
     print(f"  오탐 판정의 정밀도             {_fmt(r.fp_precision)}")
     print(f"  정탐 누락                      {r.missed_tp}건 {', '.join(r.missed_tp_ids)}".rstrip())
     print(f"  사람 확인으로 넘긴 비율        {_fmt(r.escalation_rate)} ({r.n_escalated}건)")
-    print(f"  지연 시간 p50 / p95            {r.latency_p50_ms:.0f}ms / {r.latency_p95_ms:.0f}ms")
+    note = f" (동시 {concurrency}개라 다른 알림 대기 시간 포함)" if concurrency > 1 else ""
+    print(f"  알림별 지연 p50 / p95          {r.latency_p50_ms:.0f}ms / {r.latency_p95_ms:.0f}ms{note}")
     verdicts = sorted({v for row in r.confusion.values() for v in row})
     if verdicts:
         print("\n  정답 \\ 판정  " + "  ".join(f"{v:>22}" for v in verdicts))
@@ -127,14 +132,25 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if a.event_id in labels:
             raise InputError(f"{path} line {no}: id 중복 '{a.event_id}'")
         labels[a.event_id] = raw["label"]
+    t0 = time.perf_counter()
     judgments = judge.judge(alerts)
+    elapsed_s = time.perf_counter() - t0
     report = evaluate(judgments, labels)
-    _print_report(report, path, judge.backend.model_name)
+    _print_report(report, path, judge.backend.model_name, elapsed_s, judge.concurrency)
+    if args.verbose:
+        print()
+        for j in judgments:
+            rec = _judgment_record(j)
+            print(f"  {rec['event_id']:<6} 정답={labels[j.alert.event_id]:<11} 판정={rec['verdict']:<24} "
+                  f"신뢰도={rec['confidence']:.2f}  " + " ".join(f"{k}={v}" for k, v in rec["probs"].items()))
     if args.report:
         out = Path(args.report)
         out.parent.mkdir(parents=True, exist_ok=True)
         payload = {"dataset": path.name, "model": judge.backend.model_name,
-                   "question_pack": f"{judge.pack.name} v{judge.pack.version}", **report.to_dict()}
+                   "question_pack": f"{judge.pack.name} v{judge.pack.version}",
+                   "concurrency": judge.concurrency, "elapsed_s": round(elapsed_s, 3),
+                   **report.to_dict(),
+                   "results": [dict(_judgment_record(j), label=labels[j.alert.event_id]) for j in judgments]}
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return 0
 
@@ -156,6 +172,7 @@ def _parser() -> argparse.ArgumentParser:
     e.add_argument("--dataset", required=True)
     e.add_argument("--report", help="결과를 JSON으로 저장할 경로")
     e.add_argument("--seed", type=int, default=0)
+    e.add_argument("--verbose", action="store_true", help="알림별 판정과 질문별 확률도 출력")
     e.set_defaults(func=cmd_eval)
     return ap
 

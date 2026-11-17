@@ -31,6 +31,22 @@ class OpenAICompatBackend:
         self._top_logprobs = top_logprobs
         self.model_name = model or "unknown"
 
+    def discover_model_name(self) -> str:
+        """model을 비워 뒀으면 서버의 /v1/models에서 첫 모델 이름을 가져온다 (측정 기록용). 실패하면 그대로."""
+        if self._model:
+            return self.model_name
+        url = self._url.rsplit("/chat/completions", 1)[0] + "/models"
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        try:
+            with _OPENER.open(urllib.request.Request(url, headers=headers), timeout=self._timeout_s) as resp:
+                data = json.loads(resp.read())
+            name = str(data["data"][0]["id"]).replace("\\", "/").rsplit("/", 1)[-1]
+            if name:
+                self.model_name = name
+        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
+            pass
+        return self.model_name
+
     def _body(self, messages: list[dict]) -> bytes:
         body: dict = {
             "messages": messages,
