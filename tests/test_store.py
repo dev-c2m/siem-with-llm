@@ -48,3 +48,38 @@ def test_save_judgment_marks_done_and_clears_raw(tmp_path):
     assert s.raw_of("generic", "e1") is None and s.get_judgment("generic", "nope") is None
     s.save_judgment(rec("x9"))  # 이벤트 행 없이도 저장
     assert s.get_judgment("generic", "x9").verdict == "fp"
+
+
+def test_claim_newest_first_and_claim_stale(tmp_path):
+    s = Store(tmp_path / "s.db")
+    for i in (2, 0, 1):
+        s.enqueue("generic", f"e{i}", "1", {"id": f"e{i}"}, T0 + timedelta(seconds=i))
+    assert [q.event_id for q in s.claim_stale(T0 + timedelta(seconds=1), 10)] == ["e0"]
+    assert [q.event_id for q in s.claim_batch(5, newest_first=True)] == ["e2", "e1"]
+
+
+def test_release_returns_rows_to_pending(tmp_path):
+    s = Store(tmp_path / "s.db")
+    s.enqueue("generic", "e1", "1", {"id": "e1"}, T0)
+    b = s.claim_batch(1)
+    s.release([b[0].row_id])
+    assert [q.event_id for q in s.claim_batch(1)] == ["e1"]
+
+
+def test_cleared_raw_is_not_left_in_db_file(tmp_path):
+    s = Store(tmp_path / "s.db")
+    marker = "SECRET-RAW-MARKER-" * 50
+    for i in range(20):
+        s.enqueue("generic", f"e{i}", "1", {"id": f"e{i}", "x": marker}, T0)
+    s.claim_batch(20)
+    for i in range(20):
+        s.save_judgment(rec(f"e{i}"))
+    s.close()
+    data = b"".join(f.read_bytes() for f in tmp_path.iterdir() if f.name.startswith("s.db"))
+    assert b"SECRET-RAW-MARKER" not in data
+
+
+def test_feedback_label(tmp_path):
+    s = Store(tmp_path / "s.db")
+    s.upsert_feedback("generic", "e1", "fp", None, T0)
+    assert s.feedback_label("generic", "e1") == "fp" and s.feedback_label("generic", "e2") is None

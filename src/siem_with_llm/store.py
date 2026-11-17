@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS feedback (
 """
 
 
+def _ts(dt: datetime) -> str:
+    """정렬·비교가 문자열 순서와 같도록 자릿수를 고정한 시각 문자열."""
+    return dt.isoformat(timespec="microseconds")
+
+
 @dataclass(frozen=True)
 class QueuedEvent:
     row_id: int
@@ -99,6 +104,7 @@ class Store:
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         with self._lock:
+            self._db.execute("PRAGMA secure_delete=ON")  # 지운 raw를 파일 안에서도 0으로 덮어쓴다
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
 
@@ -129,15 +135,16 @@ class Store:
             cur = db.execute(
                 "INSERT OR IGNORE INTO events (source, event_id, rule_id, raw, received_at, status) "
                 "VALUES (?, ?, ?, ?, ?, 'pending')",
-                (source, event_id, rule_id, json.dumps(raw, ensure_ascii=False), received_at.isoformat()))
+                # raw는 ASCII로 저장: 공격자 값에 짝 없는 서로게이트가 있어도 저장이 깨지지 않게
+                (source, event_id, rule_id, json.dumps(raw), _ts(received_at)))
             return cur.rowcount == 1
         return self._tx(run)
 
-    def claim_batch(self, limit: int) -> list[QueuedEvent]:
+    def _claim(self, where: str, args: tuple, order: str, limit: int) -> list[QueuedEvent]:
         def run(db):
             rows = db.execute(
                 "SELECT row_id, source, event_id, rule_id, raw, received_at FROM events "
-                "WHERE status = 'pending' ORDER BY received_at, row_id LIMIT ?", (limit,)).fetchall()
+                f"WHERE status = 'pending' {where} ORDER BY {order} LIMIT ?", (*args, limit)).fetchall()
             if rows:
                 db.executemany("UPDATE events SET status = 'processing' WHERE row_id = ?",
                                [(r["row_id"],) for r in rows])
@@ -145,6 +152,21 @@ class Store:
                                 json.loads(r["raw"]) if r["raw"] else {},
                                 datetime.fromisoformat(r["received_at"])) for r in rows]
         return self._tx(run)
+
+    def claim_batch(self, limit: int, newest_first: bool = False) -> list[QueuedEvent]:
+        order = "received_at DESC, row_id DESC" if newest_first else "received_at, row_id"
+        return self._claim("", (), order, limit)
+
+    def claim_stale(self, cutoff: datetime, limit: int) -> list[QueuedEvent]:
+        """cutoff보다 먼저 받은 대기 이벤트를 꺼낸다 (판정하지 않고 unjudged로 기록할 것들)."""
+        return self._claim("AND received_at < ?", (_ts(cutoff),), "received_at, row_id", limit)
+
+    def release(self, row_ids: list[int]) -> None:
+        """처리하다 실패한 이벤트를 대기 상태로 되돌린다."""
+        if row_ids:
+            self._tx(lambda db: db.executemany(
+                "UPDATE events SET status = 'pending' WHERE row_id = ? AND status = 'processing'",
+                [(i,) for i in row_ids]))
 
     def reset_processing(self) -> int:
         return self._tx(lambda db: db.execute(
@@ -216,6 +238,10 @@ class Store:
         self._tx(lambda db: db.execute(
             "INSERT OR REPLACE INTO feedback (source, event_id, label, analyst, received_at) VALUES (?, ?, ?, ?, ?)",
             (source, event_id, label, analyst, at.isoformat())))
+
+    def feedback_label(self, source: str, event_id: str) -> str | None:
+        rows = self._query("SELECT label FROM feedback WHERE source = ? AND event_id = ?", (source, event_id))
+        return rows[0]["label"] if rows else None
 
     def feedback_count(self) -> int:
         return self._query("SELECT COUNT(*) FROM feedback")[0][0]
