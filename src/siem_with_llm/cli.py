@@ -14,7 +14,6 @@ import getpass
 import json
 import logging
 import sys
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -163,7 +162,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     host, port = svc.address
     print(f"수신 대기: http://{host}:{port}", flush=True)
     try:
-        threading.Event().wait()
+        while True:  # Windows에서는 시간 제한 없는 Event.wait()가 Ctrl+C를 받지 못할 수 있어 짧게 끊어 잔다
+            time.sleep(1.0)
     except KeyboardInterrupt:
         print("종료 중...", flush=True)
     finally:
