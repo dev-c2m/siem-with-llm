@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 LABELS = ("tp_success", "tp_failed", "fp")
-VERDICTS = ("tp_success_suspect", "tp_failed", "fp", "uncertain", "blocked_partner_suspect")
+VERDICTS = ("tp_success_suspect", "tp_failed", "fp", "uncertain", "blocked_partner_suspect", "unjudged")
 ACTIONS = ("none", "prioritize", "auto_close", "review_sample")
 MODES = ("observe", "prioritize", "auto_close")
 

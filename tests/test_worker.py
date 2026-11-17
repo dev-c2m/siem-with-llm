@@ -1,0 +1,108 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from siem_with_llm.backends.fake import FakeBackend
+from siem_with_llm.engine import Judge
+from siem_with_llm.enrich import Enricher
+from siem_with_llm.mapping import load_mapping
+from siem_with_llm.metrics import Counters, render_prometheus
+from siem_with_llm.modes import PromotionConfig, RuleModes
+from siem_with_llm.policy import PolicyConfig
+from siem_with_llm.questions import load_pack
+from siem_with_llm.store import Store
+from siem_with_llm.worker import Worker
+
+ROOT = Path(__file__).parents[1]
+NOW = datetime(2026, 11, 18, 1, 0, tzinfo=timezone.utc)
+
+
+class ListSink:
+    name = "list"
+
+    def __init__(self):
+        self.records = []
+
+    def write(self, r):
+        self.records.append(r)
+
+    def close(self):
+        pass
+
+
+class BrokenSink:
+    name = "broken"
+
+    def write(self, r):
+        raise OSError("disk full")
+
+    def close(self):
+        pass
+
+
+def by_question(a, s, b):
+    return lambda msgs: a if "attack payload" in msgs[-1]["content"] else s if "succeeded" in msgs[-1]["content"] else b
+
+
+def make(tmp_path, answer, sinks, policy=PolicyConfig()):
+    store = Store(tmp_path / "s.db")
+    modes = RuleModes(store, PromotionConfig())
+    judge = Judge(load_pack(ROOT / "question_packs" / "web.yaml"), FakeBackend(answer), Enricher([]), policy)
+    c = Counters()
+    w = Worker(store, judge, {"generic": load_mapping(ROOT / "mappings" / "generic.yaml")}, modes, sinks, c,
+               now=lambda: NOW)
+    return store, modes, c, w
+
+
+def put(store, eid, received=NOW, source="generic", rule="31103"):
+    store.enqueue(source, eid, rule, {"id": eid, "rule_id": rule, "src_ip": "203.0.113.5"}, received)
+
+
+def test_process_judges_and_outputs(tmp_path):
+    sink = ListSink()
+    store, _, c, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    for i in range(3):
+        put(store, f"e{i}")
+    assert w.process_once() == 3 and w.process_once() == 0
+    assert [r["verdict"] for r in sink.records] == ["tp_failed"] * 3 and c.judged == {"tp_failed": 3}
+    assert store.get_judgment("generic", "e1").mode == "observe" and store.pending_count() == 0
+
+
+def test_stale_and_unmappable_are_unjudged(tmp_path):
+    def never(msgs):
+        raise AssertionError("LLM을 부르면 안 됨")
+
+    sink = ListSink()
+    store, _, c, w = make(tmp_path, never, [sink])
+    put(store, "old", received=NOW - timedelta(seconds=601))
+    put(store, "ghost", source="removed")
+    assert w.process_once() == 2
+    assert {(r["event_id"], r["verdict"], r["ai_action"]) for r in sink.records} == {
+        ("old", "unjudged", "none"), ("ghost", "unjudged", "none")}
+    assert c.unjudged == 2
+
+
+def test_mode_from_rule_modes(tmp_path):
+    sink = ListSink()
+    store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))
+    modes.set_mode("generic", "31103", "auto_close", "analyst1", NOW, force=True, reason="test")
+    put(store, "e1")
+    w.process_once()
+    assert (sink.records[0]["ai_action"], sink.records[0]["mode"]) == ("auto_close", "auto_close")
+
+
+def test_sink_failure_does_not_lose_judgment(tmp_path):
+    ok = ListSink()
+    store, _, c, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [BrokenSink(), ok])
+    put(store, "e1")
+    put(store, "e2")
+    w.process_once()
+    assert store.get_judgment("generic", "e1") is not None and len(ok.records) == 2 and c.output_errors == 2
+
+
+def test_render_prometheus():
+    c = Counters()
+    c.add_judged("fp", 120.0)
+    c.add("accepted", 3)
+    text = render_prometheus(c, pending=2)
+    assert "siem_with_llm_queue_pending 2" in text and 'siem_with_llm_judged_total{verdict="fp"} 1' in text
+    assert "siem_with_llm_ingest_accepted_total 3" in text and "siem_with_llm_judge_latency_ms_count 1" in text
