@@ -47,6 +47,14 @@ class ProbeResult:
 
 
 @dataclass(frozen=True)
+class Decision:
+    verdict: str  # VERDICTS 중 하나
+    confidence: float  # 0~1
+    ai_action: str  # ACTIONS 중 하나
+    risk_score: int  # 0~100, 정렬용
+
+
+@dataclass(frozen=True)
 class Enrichment:
     """원본에 없는 판단 근거. SIEM 밖에서 계산한다."""
 
