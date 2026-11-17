@@ -67,7 +67,8 @@ class ServiceApp:
         self.max_queue = max_queue
         self.now = now
 
-    def _authorized(self, headers: dict[str, str]) -> bool:
+    def authorized(self, headers: MappingABC[str, str]) -> bool:
+        headers = {k.lower(): v for k, v in headers.items()}
         if not self.api_key:
             return True
         given = headers.get("x-api-key")
@@ -95,7 +96,7 @@ class ServiceApp:
                 return _json(405, {"error": "method not allowed"})
             return _json(200, {"status": "ok", "pending": self.store.pending_count()})
 
-        if not self._authorized(headers):
+        if not self.authorized(headers):
             return _json(401, {"error": "unauthorized"})
         if len(body) > self.max_body_bytes:
             return _json(413, {"error": "body too large"})
@@ -191,6 +192,9 @@ def make_http_server(app: ServiceApp, host: str, port: int) -> ThreadingHTTPServ
                     raise ValueError
             except ValueError:
                 self._send(*_json(400, {"error": "invalid Content-Length"}), close=True)
+                return
+            if self.path.split("?", 1)[0].strip("/") != "healthz" and not app.authorized(dict(self.headers.items())):
+                self._send(*_json(401, {"error": "unauthorized"}), close=True)  # before reading the body
                 return
             if length > app.max_body_bytes:
                 self._send(*_json(413, {"error": "body too large"}), close=True)  # the body is never read

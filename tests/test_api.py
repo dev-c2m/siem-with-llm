@@ -1,4 +1,5 @@
 import json
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -82,6 +83,19 @@ def test_feedback_and_judgment_lookup(tmp_path):
     assert st == 200 and rec["verdict"] == "fp" and call(app, "GET", "/v1/judgments/generic/none")[0] == 404
     st, text = call(app, "GET", "/metrics")
     assert st == 200 and "siem_with_llm_queue_pending 0" in text
+
+
+def test_unauthorized_body_is_never_read(tmp_path):
+    app, _, _ = make(tmp_path)
+    srv = make_http_server(app, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(srv.server_address[:2], timeout=3) as c:
+            c.sendall(b"POST /v1/events/generic HTTP/1.1\r\nHost: x\r\nContent-Length: 500000\r\n\r\n")
+            assert c.recv(4096).startswith(b"HTTP/1.1 401")
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_real_socket_and_500(tmp_path):
