@@ -28,6 +28,15 @@ class ImportSummary:
     demoted: int
 
 
+def demote_if_missed_tp(modes: RuleModes, source: str, rule_id: str, event_id: str, verdict: str,
+                        label: str, now: datetime) -> tuple[bool, bool]:
+    """(missed_tp, demoted) for one judgment and its analyst label."""
+    if not is_missed_tp(verdict, label):
+        return False, False
+    demoted = modes.auto_demote(source, rule_id, now, {"event_id": event_id, "verdict": verdict, "label": label})
+    return True, demoted
+
+
 def record_feedback(store: Store, modes: RuleModes, source: str, event_id: str, label: str,
                     analyst: str | None, now: datetime) -> FeedbackResult:
     if label not in LABELS:
@@ -36,11 +45,8 @@ def record_feedback(store: Store, modes: RuleModes, source: str, event_id: str, 
     j = store.get_judgment(source, event_id)
     if j is None:
         return FeedbackResult(False, False, False)
-    if not is_missed_tp(j.verdict, label):
-        return FeedbackResult(True, False, False)
-    demoted = modes.auto_demote(source, j.rule_id, now,
-                                {"event_id": event_id, "verdict": j.verdict, "label": label})
-    return FeedbackResult(True, True, demoted)
+    missed, demoted = demote_if_missed_tp(modes, source, j.rule_id, event_id, j.verdict, label, now)
+    return FeedbackResult(True, missed, demoted)
 
 
 def import_feedback_csv(path: Path, store: Store, modes: RuleModes, now: datetime,

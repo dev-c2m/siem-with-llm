@@ -122,6 +122,21 @@ def test_feedback_before_judgment_demotes(tmp_path):
     assert store.list_audit(1)[0]["action"] == "auto_demote"
 
 
+def test_demote_failure_does_not_lose_output(tmp_path):
+    sink = ListSink()
+    store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink])
+    store.upsert_feedback("generic", "e1", "tp_success", "analyst1", NOW)
+
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    modes.auto_demote = broken
+    put(store, "e1")
+    put(store, "e2")
+    assert w.process_once() == 2
+    assert sorted(r["event_id"] for r in sink.records) == ["e1", "e2"] and store.pending_count() == 0
+
+
 def test_failed_batch_returns_to_queue(tmp_path):
     store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [ListSink()])
     put(store, "e1")

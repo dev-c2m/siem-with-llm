@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 from .engine import Judge
-from .evaluate import is_missed_tp
+from .feedback import demote_if_missed_tp
 from .mapping import Mapping, normalize
 from .metrics import Counters
 from .models import Alert
@@ -57,10 +57,14 @@ class Worker:
         self.store.save_judgment(rec)
         in_flight.discard(q.row_id)
         # Feedback may have arrived before the judgment; check for a missed true positive now.
-        label = self.store.feedback_label(rec.source, rec.event_id)
-        if label and is_missed_tp(rec.verdict, label):
-            self.modes.auto_demote(rec.source, rec.rule_id, self.now(),
-                                   {"event_id": rec.event_id, "verdict": rec.verdict, "label": label})
+        try:
+            label = self.store.feedback_label(rec.source, rec.event_id)
+            if label:
+                demote_if_missed_tp(self.modes, rec.source, rec.rule_id, rec.event_id, rec.verdict, label,
+                                    self.now())
+        except Exception:  # noqa: BLE001 - the judgment is saved and must still be emitted
+            log.exception("auto-demote check failed: source=%s rule_id=%s event_id=%s",
+                          rec.source, rec.rule_id, rec.event_id)
 
     def _unjudged(self, q: QueuedEvent, now: datetime, in_flight: set[int]) -> None:
         rec = JudgmentRecord(q.source, q.event_id, q.rule_id, "unjudged", 0.0, "none", 0,
