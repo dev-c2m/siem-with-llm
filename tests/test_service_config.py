@@ -1,0 +1,45 @@
+from pathlib import Path
+
+import pytest
+
+from siem_with_llm.config import ConfigError, check_bind_security, load_config
+
+ROOT = Path(__file__).parents[1]
+
+
+def test_example_service_section():
+    cfg = load_config(ROOT / "config.example.yaml", env={})
+    assert (cfg.service.host, cfg.service.port) == ("127.0.0.1", 8787)
+    assert cfg.service.db_path == ROOT / "siem-with-llm.db"
+    assert cfg.sources == {"generic": ROOT / "mappings" / "generic.yaml"}
+    assert cfg.outputs[0] == {"type": "jsonl", "path": str(ROOT / "output" / "judgments.jsonl")}
+    assert cfg.promotion.min_samples == 500 and cfg.pinned_observe == frozenset()
+
+
+def test_plan1_style_config_gets_defaults(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n", encoding="utf-8")
+    cfg = load_config(p, env={})
+    assert cfg.sources == {"generic": tmp_path / "m.yaml"} and cfg.service.db_path == tmp_path / "siem-with-llm.db"
+    assert cfg.outputs[0]["path"] == str(tmp_path / "output" / "judgments.jsonl")
+
+
+def test_pinned_and_bad_pinned(tmp_path):
+    p = tmp_path / "c.yaml"
+    base = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+    p.write_text(base + "pinned_observe: ['generic:100', 'wazuh:5710']\n", encoding="utf-8")
+    assert load_config(p, env={}).pinned_observe == frozenset({("generic", "100"), ("wazuh", "5710")})
+    p.write_text(base + "pinned_observe: ['nocolon']\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="pinned_observe"):
+        load_config(p, env={})
+
+
+def test_remote_bind_requires_key(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+                 "service: {host: 0.0.0.0}\n", encoding="utf-8")
+    svc = load_config(p, env={}).service
+    with pytest.raises(ConfigError, match="API 키"):
+        check_bind_security(svc, env={})
+    check_bind_security(svc, env={"SIEM_WITH_LLM_INGEST_KEY": "k" * 24})
+    check_bind_security(load_config(ROOT / "config.example.yaml", env={}).service, env={})

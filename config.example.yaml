@@ -26,3 +26,32 @@ policy:
   auto_close_min_confidence: 0.95  # auto_close 모드에서 자동 종결할 최소 신뢰도 (fp만)
   review_sample_rate: 0.02         # 자동 종결 대상 중 사람이 다시 보는 비율
   blocked_actions: [blocked, deny, drop]
+
+# ---- 판정 서비스 (siem-with-llm serve) ----
+service:
+  host: 127.0.0.1          # 다른 장비에서 받으려면 바꾼다. 루프백이 아니면 수신 API 키가 꼭 있어야 한다
+  port: 8787
+  api_key_env: SIEM_WITH_LLM_INGEST_KEY   # 수신 API 키를 넣을 환경변수 이름
+  db_path: siem-with-llm.db               # 큐, 판정, 피드백, 모드를 담는 SQLite 파일
+  batch_size: 8            # 한 번에 꺼내 판정하는 이벤트 수
+  max_age_s: 600           # 받은 지 이보다 오래된 이벤트는 판정하지 않고 unjudged로 기록
+  max_queue: 10000         # 큐가 이만큼 차면 새 이벤트를 503으로 거절
+  max_body_bytes: 1000000  # 요청 본문 최대 크기
+
+sources:                   # 수신 경로 /v1/events/<이름> 과 그 이벤트의 매핑 파일
+  generic: mappings/generic.yaml
+
+outputs:                   # 판정 결과를 내보낼 곳
+  - type: jsonl
+    path: output/judgments.jsonl
+  # - type: syslog
+  #   host: 127.0.0.1
+  #   port: 514
+  #   protocol: udp        # udp 또는 tcp
+
+promotion:                 # auto_close로 올리는 기준 (룰별 피드백 표본)
+  min_samples: 500
+  min_fp_precision: 0.99
+  max_missed_tp: 0
+
+pinned_observe: []         # 항상 observe에 고정할 룰. 예: ["generic:100200"]
