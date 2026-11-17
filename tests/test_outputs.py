@@ -1,0 +1,68 @@
+import json
+import socket
+from datetime import datetime, timezone
+
+import pytest
+
+from siem_with_llm.outputs import JsonlSink, SyslogSink, build_sinks, output_record
+from siem_with_llm.store import JudgmentRecord
+
+T0 = datetime(2026, 11, 18, tzinfo=timezone.utc)
+REC = JudgmentRecord("generic", "e1", "31103", "tp_failed", 0.987654, "none", 72, "observe",
+                     {"attack": 0.987654, "success": None}, "qwen", 310.0, T0)
+
+
+def test_output_record_fields():
+    r = output_record(REC)
+    assert set(r) == {"event_id", "source", "rule_id", "verdict", "confidence", "ai_action", "risk_score",
+                      "mode", "probs", "model", "judged_at"}
+    assert r["judged_at"] == "2026-11-18T00:00:00Z" and r["confidence"] == 0.9877 and r["probs"]["success"] is None
+
+
+def test_jsonl_sink_appends_utf8(tmp_path):
+    sink = JsonlSink(tmp_path / "out" / "j.jsonl")
+    sink.write({"event_id": "e1", "note": "한글"})
+    sink.write({"event_id": "e2"})
+    sink.close()
+    lines = (tmp_path / "out" / "j.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["event_id"] for line in lines] == ["e1", "e2"] and "한글" in lines[0]
+
+
+def test_syslog_udp():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.settimeout(2)
+    sink = SyslogSink("127.0.0.1", srv.getsockname()[1], "udp")
+    sink.write(output_record(REC))
+    sink.close()
+    parts = srv.recv(65535).decode("utf-8").split(" ", 7)
+    srv.close()
+    assert parts[0] == "<134>1" and parts[3] == "siem-with-llm" and parts[5] == "judgment"
+    assert json.loads(parts[7])["event_id"] == "e1"
+
+
+def test_syslog_tcp_octet_counting():
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(2)
+    sink = SyslogSink("127.0.0.1", srv.getsockname()[1], "tcp")
+    sink.write({"event_id": "e1"})
+    conn, _ = srv.accept()
+    conn.settimeout(2)
+    data = conn.recv(65535)
+    length, msg = data.split(b" ", 1)
+    assert int(length) == len(msg) and msg.startswith(b"<134>1 ")
+    sink.close()
+    conn.close()
+    srv.close()
+
+
+def test_build_sinks(tmp_path):
+    sinks = build_sinks([{"type": "jsonl", "path": str(tmp_path / "a.jsonl")},
+                         {"type": "syslog", "host": "127.0.0.1", "port": 5514, "protocol": "udp"}])
+    assert [s.name for s in sinks] == ["jsonl:a.jsonl", "syslog:127.0.0.1:5514/udp"]
+    for s in sinks:
+        s.close()
+    with pytest.raises(ValueError, match="type"):
+        build_sinks([{"type": "kafka"}])
