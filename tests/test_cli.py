@@ -1,0 +1,65 @@
+import json
+from pathlib import Path
+
+from siem_with_llm.cli import main
+
+ROOT = Path(__file__).parents[1]
+
+
+def write_cfg(tmp_path, url):
+    text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+    text = text.replace("http://127.0.0.1:8080", url)
+    for rel in ("question_packs/web.yaml", "mappings/generic.yaml", "config/partners.example.txt"):
+        text = text.replace(rel, str(ROOT / rel).replace("\\", "/"))
+    p = tmp_path / "cfg.yaml"
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def test_judge_cli_outputs_utf8_jsonl(tmp_path, llm_stub, capsysbinary):
+    events = tmp_path / "e.jsonl"
+    events.write_text(json.dumps({"id": "k1", "rule_id": "31103", "src_ip": "203.0.113.5",
+                                  "url": "/검색?q=' OR 1=1--"}, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert main(["judge", "--config", str(write_cfg(tmp_path, llm_stub.url)), "--input", str(events)]) == 0
+    line = capsysbinary.readouterr().out.decode("utf-8").strip()
+    rec = json.loads(line)
+    assert rec["event_id"] == "k1" and set(rec["probs"]) == {"attack", "success", "benign"}
+    assert rec["verdict"] == "tp_success_suspect" and rec["ai_action"] == "none"
+    assert "검색" in llm_stub.requests[0]["messages"][1]["content"]
+
+
+def test_judge_cli_bad_json_line(tmp_path, llm_stub, capsys):
+    events = tmp_path / "e.jsonl"
+    events.write_text('{"id": "k1", "rule_id": "1"}\nnot json\n', encoding="utf-8")
+    assert main(["judge", "--config", str(write_cfg(tmp_path, llm_stub.url)), "--input", str(events)]) == 2
+    assert "line 2" in capsys.readouterr().err
+
+
+def test_eval_cli_writes_report(tmp_path, llm_stub):
+    ds = tmp_path / "d.jsonl"
+    ds.write_text("\n".join(json.dumps({"id": f"d{i}", "rule_id": "1", "label": "tp_failed"})
+                            for i in range(3)) + "\n", encoding="utf-8")
+    report = tmp_path / "r.json"
+    assert main(["eval", "--config", str(write_cfg(tmp_path, llm_stub.url)), "--dataset", str(ds),
+                 "--report", str(report)]) == 0
+    assert json.loads(report.read_text(encoding="utf-8"))["n"] == 3
+
+
+def test_eval_cli_rejects_bad_label(tmp_path, llm_stub, capsys):
+    ds = tmp_path / "d.jsonl"
+    ds.write_text(json.dumps({"id": "x", "rule_id": "1", "label": "tp"}) + "\n", encoding="utf-8")
+    assert main(["eval", "--config", str(write_cfg(tmp_path, llm_stub.url)), "--dataset", str(ds)]) == 2
+    assert "line 1" in capsys.readouterr().err
+
+
+def test_env_overrides_llm_url(tmp_path):
+    from siem_with_llm.config import load_config
+    cfg = load_config(write_cfg(tmp_path, "http://127.0.0.1:1"), env={"SIEM_WITH_LLM_URL": "http://127.0.0.1:2"})
+    assert cfg.llm.base_url == "http://127.0.0.1:2" and cfg.policy.review_sample_rate == 0.02
+
+
+def test_relative_paths_resolve_from_config_dir():
+    from siem_with_llm.config import load_config
+    cfg = load_config(ROOT / "config.example.yaml", env={})
+    assert cfg.question_pack == ROOT / "question_packs" / "web.yaml" and cfg.question_pack.exists()
+    assert cfg.llm.api_key_env == "SIEM_WITH_LLM_API_KEY"

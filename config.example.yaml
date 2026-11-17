@@ -1,0 +1,28 @@
+# siem-with-llm 설정 예시. 복사해서 고쳐 쓴다.
+# 경로는 이 파일이 있는 폴더 기준 상대경로.
+# 비밀값(API 키)은 여기에 쓰지 않는다. api_key_env에 적은 환경변수에 넣는다.
+
+llm:
+  base_url: http://127.0.0.1:8080   # 환경변수 SIEM_WITH_LLM_URL이 있으면 그 값을 쓴다
+  model: ""                          # 서버가 모델 이름을 요구할 때만
+  api_key_env: SIEM_WITH_LLM_API_KEY
+  timeout_s: 30
+  concurrency: 4                     # 동시에 보내는 질문 수. llama-server -np 값과 맞춘다
+  top_logprobs: 20
+
+question_pack: question_packs/web.yaml
+mapping: mappings/generic.yaml
+partner_cidrs_file: config/partners.example.txt   # 협력사·내부 대역. 없으면 빈 값
+
+enrich:
+  src_window_s: 300   # 출발지별 알림 수를 세는 시간 창(초)
+
+policy:
+  t_attack: 0.5
+  t_success: 0.5
+  t_benign: 0.7
+  min_confidence: 0.7              # 이보다 낮으면 uncertain → 사람 확인
+  min_coverage: 0.5
+  auto_close_min_confidence: 0.95  # auto_close 모드에서 자동 종결할 최소 신뢰도 (fp만)
+  review_sample_rate: 0.02         # 자동 종결 대상 중 사람이 다시 보는 비율
+  blocked_actions: [blocked, deny, drop]
