@@ -1,0 +1,47 @@
+from pathlib import Path
+
+import pytest
+
+from siem_with_llm.mapping import Mapping, MappingError, load_mapping, normalize
+
+GENERIC = Path(__file__).parents[1] / "mappings" / "generic.yaml"
+
+
+def test_generic_mapping_normalizes_flat_event():
+    m = load_mapping(GENERIC)
+    a = normalize({"id": "a1", "rule_id": 31103, "level": 7, "src_ip": "203.0.113.10",
+                   "url": "/x?id=1'", "status": 403, "resp_bytes": 312}, m)
+    assert a.event_id == "a1" and a.source_siem == "generic"
+    assert a.rule_id == "31103" and a.level == 7 and a.status == 403
+    assert a.untrusted_fields == ("method", "url", "user_agent")
+
+
+def test_dotted_paths():
+    m = Mapping(name="t", source_siem="wazuh", event_id="id",
+                fields={"rule_id": "rule.id", "src_ip": "data.srcip"}, untrusted=())
+    a = normalize({"id": "e1", "rule": {"id": "5710"}, "data": {"srcip": "192.0.2.1"}}, m)
+    assert a.rule_id == "5710" and a.src_ip == "192.0.2.1"
+
+
+def test_coercion_and_missing():
+    m = load_mapping(GENERIC)
+    a = normalize({"id": "a2", "rule_id": "1", "status": "403", "level": "x",
+                   "timestamp": "2026-11-18T01:02:03Z"}, m)
+    assert a.status == 403 and a.level is None and a.resp_bytes is None
+    assert a.timestamp.tzinfo is not None and a.timestamp.hour == 1
+
+
+def test_bad_mapping_file_raises(tmp_path):
+    p = tmp_path / "bad.yaml"
+    p.write_text("name: x\nsource_siem: x\nevent_id: id\nfields:\n  rule_id: r\n  src_addr: s\n",
+                 encoding="utf-8")
+    with pytest.raises(MappingError, match="src_addr"):
+        load_mapping(p)
+
+
+def test_missing_event_id_or_rule_id_raises():
+    m = load_mapping(GENERIC)
+    with pytest.raises(MappingError, match="event_id"):
+        normalize({"rule_id": "1"}, m)
+    with pytest.raises(MappingError, match="rule_id"):
+        normalize({"id": "a3"}, m)

@@ -1,0 +1,24 @@
+# 공통 JSON 형식 매핑. 데이터셋(datasets/)도 이 형식이다.
+# 형식: Alert 필드 이름: 원본 필드 경로 (중첩 필드는 점으로, 예: rule.id)
+# 다른 SIEM은 이 파일을 복사해서 오른쪽 경로만 바꿔 쓴다.
+name: generic
+source_siem: generic
+event_id: id
+fields:
+  rule_id: rule_id
+  level: level
+  description: description
+  timestamp: timestamp
+  src_ip: src_ip
+  dst: dst
+  method: method
+  url: url
+  user_agent: user_agent
+  status: status
+  resp_bytes: resp_bytes
+  baseline_bytes: baseline_bytes
+  ip_reputation: ip_reputation
+  asset: asset
+  device_action: device_action
+# 공격자가 마음대로 넣을 수 있는 필드. 프롬프트에서 신뢰할 수 없는 영역으로 따로 감싼다.
+untrusted: [method, url, user_agent]
