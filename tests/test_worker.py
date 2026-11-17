@@ -1,5 +1,8 @@
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 from siem_with_llm.backends.fake import FakeBackend
 from siem_with_llm.engine import Judge
@@ -106,3 +109,55 @@ def test_render_prometheus():
     text = render_prometheus(c, pending=2)
     assert "siem_with_llm_queue_pending 2" in text and 'siem_with_llm_judged_total{verdict="fp"} 1' in text
     assert "siem_with_llm_ingest_accepted_total 3" in text and "siem_with_llm_judge_latency_ms_count 1" in text
+
+
+def test_feedback_before_judgment_demotes(tmp_path):
+    sink = ListSink()
+    store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))
+    modes.set_mode("generic", "31103", "auto_close", "analyst1", NOW, force=True, reason="test")
+    store.upsert_feedback("generic", "e1", "tp_success", "analyst1", NOW)
+    put(store, "e1")
+    w.process_once()
+    assert sink.records[0]["verdict"] == "fp" and modes.mode_for("generic", "31103") == "observe"
+    assert store.list_audit(1)[0]["action"] == "auto_demote"
+
+
+def test_failed_batch_returns_to_queue(tmp_path):
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [ListSink()])
+    put(store, "e1")
+    real = store.save_judgment
+    calls = []
+
+    def flaky(rec):
+        calls.append(rec.event_id)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        real(rec)
+
+    store.save_judgment = flaky
+    with pytest.raises(sqlite3.OperationalError):
+        w.process_once()
+    assert w.process_once() == 1 and store.get_judgment("generic", "e1") is not None
+    assert store.pending_count() == 0
+
+
+def test_record_mode_is_the_mode_policy_used(tmp_path):
+    sink = ListSink()
+    store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))
+    first = iter(["auto_close"])
+    modes.mode_for = lambda source, rule_id: next(first, "observe")  # 판정 도중 강등된 상황
+    put(store, "e1")
+    w.process_once()
+    assert (sink.records[0]["mode"], sink.records[0]["ai_action"]) == ("auto_close", "auto_close")
+
+
+def test_stale_swept_first_then_newest_first(tmp_path):
+    sink = ListSink()
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    w.batch_size = 2
+    put(store, "old", received=NOW - timedelta(seconds=601))
+    for i in range(3):
+        put(store, f"n{i}", received=NOW - timedelta(seconds=30 - i))
+    w.process_once()
+    assert [(r["event_id"], r["verdict"]) for r in sink.records] == [
+        ("old", "unjudged"), ("n2", "tp_failed"), ("n1", "tp_failed")]

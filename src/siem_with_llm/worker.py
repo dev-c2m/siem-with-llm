@@ -1,13 +1,18 @@
-"""큐 워커: 수신 큐에서 이벤트를 꺼내 판정하고, 저장하고, 출력으로 내보낸다."""
+"""큐 워커: 수신 큐에서 이벤트를 꺼내 판정하고, 저장하고, 출력으로 내보낸다.
+
+큐가 밀렸을 때는 최신 알림을 먼저 판정한다. 받은 지 max_age_s가 지난 알림은 LLM에 보내지 않고
+바로 unjudged로 기록한다 (오래된 알림에 늦게 판정을 붙이는 것보다 최신 알림이 관제에 중요하다).
+"""
 
 from __future__ import annotations
 
 import logging
 import threading
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .engine import Judge
+from .evaluate import is_missed_tp
 from .mapping import Mapping, normalize
 from .metrics import Counters
 from .models import Alert
@@ -16,6 +21,8 @@ from .outputs import OutputSink, output_record
 from .store import JudgmentRecord, QueuedEvent, Store
 
 log = logging.getLogger(__name__)
+
+STALE_SWEEP = 1000  # 한 번에 unjudged로 넘기는 오래된 이벤트 최대 수 (LLM을 안 쓰므로 많이 처리)
 
 
 def _utcnow() -> datetime:
@@ -46,51 +53,69 @@ class Worker:
                 log.warning("출력 실패: sink=%s source=%s event_id=%s (%s)",
                             sink.name, rec.source, rec.event_id, type(e).__name__)
 
-    def _unjudged(self, q: QueuedEvent, now: datetime) -> None:
+    def _save(self, rec: JudgmentRecord, q: QueuedEvent, in_flight: set[int]) -> None:
+        self.store.save_judgment(rec)
+        in_flight.discard(q.row_id)
+        # 피드백이 판정보다 먼저 와 있었으면, 여기서 정탐 누락을 확인해 강등한다
+        label = self.store.feedback_label(rec.source, rec.event_id)
+        if label and is_missed_tp(rec.verdict, label):
+            self.modes.auto_demote(rec.source, rec.rule_id, self.now(),
+                                   {"event_id": rec.event_id, "verdict": rec.verdict, "label": label})
+
+    def _unjudged(self, q: QueuedEvent, now: datetime, in_flight: set[int]) -> None:
         rec = JudgmentRecord(q.source, q.event_id, q.rule_id, "unjudged", 0.0, "none", 0,
                              self.modes.mode_for(q.source, q.rule_id), {}, self.judge.backend.model_name,
                              0.0, now)
-        self.store.save_judgment(rec)
+        self._save(rec, q, in_flight)
         self.counters.add("unjudged")
         self._emit(rec)
 
     def process_once(self) -> int:
-        batch = self.store.claim_batch(self.batch_size)
-        if not batch:
-            return 0
         now = self.now()
-        todo: list[tuple[QueuedEvent, Alert]] = []
+        cutoff = now - timedelta(seconds=self.max_age_s)
+        stale = self.store.claim_stale(cutoff, STALE_SWEEP)
+        batch = self.store.claim_batch(self.batch_size, newest_first=True)
+        in_flight = {q.row_id for q in stale + batch}
+        try:
+            for q in stale:
+                self._unjudged(q, now, in_flight)
+            self._judge_batch(batch, now, in_flight)
+        except BaseException:
+            self.store.release(sorted(in_flight))  # 저장 못 한 이벤트는 대기열로 되돌려 다시 처리
+            raise
+        return len(stale) + len(batch)
+
+    def _judge_batch(self, batch: list[QueuedEvent], now: datetime, in_flight: set[int]) -> None:
+        todo: list[tuple[QueuedEvent, Alert, str]] = []
         for q in batch:
             mapping = self.mappings.get(q.source)
             if (now - q.received_at).total_seconds() > self.max_age_s or mapping is None:
-                self._unjudged(q, now)
+                self._unjudged(q, now, in_flight)
                 continue
             try:
                 alert = normalize(q.raw, mapping)
             except Exception as e:  # noqa: BLE001 - 매핑할 수 없는 이벤트는 판정하지 않고 넘긴다
                 log.warning("매핑 실패: source=%s event_id=%s (%s)", q.source, q.event_id, type(e).__name__)
-                self._unjudged(q, now)
+                self._unjudged(q, now, in_flight)
                 continue
-            todo.append((q, alert))
+            # 모드는 한 번만 읽는다: 정책이 쓴 모드와 기록되는 모드가 항상 같도록
+            todo.append((q, alert, self.modes.mode_for(q.source, alert.rule_id)))
+        if not todo:
+            return
 
-        if todo:
-            source_of = {id(alert): q.source for q, alert in todo}
-            judgments = self.judge.judge(
-                [alert for _, alert in todo],
-                mode_for=lambda a: self.modes.mode_for(source_of[id(a)], a.rule_id))
-            judged_at = self.now()
-            for (q, alert), j in zip(todo, judgments):
-                d = j.decision
-                rec = JudgmentRecord(
-                    source=q.source, event_id=q.event_id, rule_id=alert.rule_id, verdict=d.verdict,
-                    confidence=d.confidence, ai_action=d.ai_action, risk_score=d.risk_score,
-                    mode=self.modes.mode_for(q.source, alert.rule_id),
-                    probs={k: p.p_yes for k, p in j.probes.items()}, model=j.model,
-                    latency_ms=j.latency_ms, judged_at=judged_at)
-                self.store.save_judgment(rec)
-                self.counters.add_judged(d.verdict, j.latency_ms)
-                self._emit(rec)
-        return len(batch)
+        mode_of = {id(alert): mode for _, alert, mode in todo}
+        judgments = self.judge.judge([alert for _, alert, _ in todo], mode_for=lambda a: mode_of[id(a)])
+        judged_at = self.now()
+        for (q, alert, mode), j in zip(todo, judgments):
+            d = j.decision
+            rec = JudgmentRecord(
+                source=q.source, event_id=q.event_id, rule_id=alert.rule_id, verdict=d.verdict,
+                confidence=d.confidence, ai_action=d.ai_action, risk_score=d.risk_score, mode=mode,
+                probs={k: p.p_yes for k, p in j.probes.items()}, model=j.model,
+                latency_ms=j.latency_ms, judged_at=judged_at)
+            self._save(rec, q, in_flight)
+            self.counters.add_judged(d.verdict, j.latency_ms)
+            self._emit(rec)
 
     def run(self, stop: threading.Event, idle_s: float = 0.2) -> None:
         while not stop.is_set():
