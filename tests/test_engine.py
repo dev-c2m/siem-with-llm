@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 from pathlib import Path
@@ -80,3 +81,66 @@ def test_concurrency_limit():
 
     Judge(PACK, FakeBackend(slow), Enricher([]), PolicyConfig(), concurrency=2).judge(alerts(4))
     assert peak == 2
+
+
+def test_blocked_alert_skips_the_failed_question():
+    asked = []
+    answer = by_question(0.99, 0.0, 0.0)
+
+    def record(msgs):
+        asked.append(msgs[-1]["content"])
+        return answer(msgs)
+
+    blocked = normalize({"id": "b", "rule_id": "31103", "src_ip": "203.0.113.5", "device_action": "deny"}, MAP)
+    out = Judge(PACK, FakeBackend(record), Enricher([]), PolicyConfig()).judge([blocked])
+    assert set(out[0].probes) == {"attack", "success", "benign"} and len(asked) == 3
+    assert out[0].decision.verdict == "tp_failed"
+
+
+def _tracking_backend():
+    """Records (thread, alert) per call; the alert is told apart by its description."""
+    calls, lock = [], threading.Lock()
+    answer = by_question(0.99, 0.0, 0.0)
+
+    def probe(msgs):
+        eid = re.search(r"desc=(d\d+)", msgs[-1]["content"]).group(1)
+        with lock:
+            calls.append((threading.get_ident(), eid))
+        time.sleep(0.005)
+        return answer(msgs)
+    return FakeBackend(probe), calls
+
+
+def tagged_alerts(n):
+    return [normalize({"id": f"e{i}", "rule_id": "31103", "src_ip": "203.0.113.5", "description": f"d{i}"}, MAP)
+            for i in range(n)]
+
+
+def test_questions_of_one_alert_run_in_a_row_on_one_worker():
+    # Same worker, back to back: llama.cpp can then reuse the slot that holds this alert's prompt.
+    backend, calls = _tracking_backend()
+    Judge(PACK, backend, Enricher([]), PolicyConfig(), concurrency=2).judge(tagged_alerts(6))
+    for eid in {e for _, e in calls}:
+        threads = {t for t, e in calls if e == eid}
+        assert len(threads) == 1, eid
+        seq = [e for t, e in calls if t in threads]
+        first = seq.index(eid)
+        assert seq[first:first + len(PACK.questions)] == [eid] * len(PACK.questions), eid
+
+
+def test_few_alerts_still_ask_their_questions_in_parallel():
+    # With fewer alerts than workers, asking in a row would only add latency.
+    active, peak, lock = 0, 0, threading.Lock()
+
+    def slow(msgs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return 0.5
+
+    Judge(PACK, FakeBackend(slow), Enricher([]), PolicyConfig(), concurrency=4).judge(alerts(1))
+    assert peak == 4

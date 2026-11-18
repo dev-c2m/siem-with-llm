@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 from .models import MODES, Alert, Decision, Enrichment, ProbeResult
 
@@ -27,12 +27,27 @@ class PolicyConfig:
     review_sample_rate: float = 0.02  # share of auto-close candidates sent back to a human
     blocked_actions: tuple[str, ...] = ("blocked", "deny", "drop")
 
+    def __post_init__(self) -> None:
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if isinstance(v, (int, float)) and not 0.0 <= v <= 1.0:
+                raise ValueError(f"{f.name} must be between 0 and 1, got {v}")
+
+
+def is_blocked(alert: Alert, cfg: PolicyConfig) -> bool:
+    action = (alert.device_action or "").strip().lower()
+    return action in {x.lower() for x in cfg.blocked_actions}
+
+
+def skipped_questions(alert: Alert, cfg: PolicyConfig) -> set[str]:
+    """Questions whose answer the policy would ignore for this alert, so the engine need not ask them."""
+    return {"failed"} if is_blocked(alert, cfg) else set()
+
 
 def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
              cfg: PolicyConfig) -> tuple[str, float, int]:
     """(verdict, confidence, risk)."""
-    action = (alert.device_action or "").strip().lower()
-    blocked = action in {x.lower() for x in cfg.blocked_actions}
+    blocked = is_blocked(alert, cfg)
     results = [probes.get(k) for k in QUESTION_KEYS]
 
     def base_risk(a: float, s: float) -> int:
@@ -59,12 +74,12 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
         return "uncertain", 0.0, max(risk, 50)
     else:  # rule 6
         failed = probes.get("failed")  # optional: does the alert show that the attack did not work?
-        if failed is None:
+        if blocked or failed is None:  # the device's block is the evidence; or the pack has no such question
             verdict, conf = "tp_failed", min(a, 1 - s)
         elif failed.p_yes is None or failed.error or failed.coverage < cfg.min_coverage:
             return "uncertain", 0.0, max(risk, 50)
         else:
-            f = 1.0 if blocked else failed.p_yes
+            f = failed.p_yes
             if f < cfg.t_failed:  # an attack, but nothing shows whether it worked: a human decides
                 return "uncertain", min(a, 1 - f), max(risk, 50)
             verdict, conf = "tp_failed", min(a, 1 - s, f)

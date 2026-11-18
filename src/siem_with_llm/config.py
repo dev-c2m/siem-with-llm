@@ -99,7 +99,7 @@ def _build(cls: type, values: dict, section: str) -> Any:
         kwargs[k] = v
     try:
         return cls(**kwargs)
-    except TypeError as e:
+    except (TypeError, ValueError) as e:
         raise ConfigError(f"invalid '{section}': {e}") from e
 
 
