@@ -80,3 +80,16 @@ def test_eval_mapping_override(tmp_path, llm_stub, capsys):
                  "--mapping", str(ROOT / "mappings" / "wazuh.yaml")]) == 0
     assert "alerts: 3" in capsys.readouterr().out
     assert "rule=100101" in "".join(r["messages"][1]["content"] for r in llm_stub.requests)
+
+
+def test_newer_database_is_a_clean_error(tmp_path, llm_stub, capsys):
+    import sqlite3
+
+    cfg = write_cfg(tmp_path, llm_stub.url)
+    db = tmp_path / "siem-with-llm.db"
+    con = sqlite3.connect(db)
+    con.execute("PRAGMA user_version = 99")
+    con.commit()
+    con.close()
+    assert main(["modes", "list", "--config", str(cfg)]) == 2
+    assert "newer version of siem-with-llm" in capsys.readouterr().err

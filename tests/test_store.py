@@ -1,6 +1,10 @@
+import dataclasses
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from siem_with_llm.store import JudgmentRecord, Store
+import pytest
+
+from siem_with_llm.store import SCHEMA_VERSION, JudgmentRecord, SchemaError, Store
 
 T0 = datetime(2026, 11, 18, tzinfo=timezone.utc)
 
@@ -91,3 +95,72 @@ def test_judgments_since(tmp_path):
     for i, dt in enumerate((t0, t0 + timedelta(seconds=1, microseconds=500), t0 + timedelta(minutes=10))):
         s.save_judgment(JudgmentRecord("wazuh", f"e{i}", "31103", "fp", 0.9, "none", 0, "observe", {}, "m", 1.0, dt))
     assert [r.event_id for r in s.judgments_since(t0 + timedelta(seconds=1))] == ["e1", "e2"]
+
+
+# The schema of databases made before schema versions existed (v0.0.x).
+V0_SCHEMA = """
+CREATE TABLE events (row_id INTEGER PRIMARY KEY, source TEXT NOT NULL, event_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL, raw TEXT, received_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done')), UNIQUE (source, event_id));
+CREATE INDEX events_status ON events (status, received_at, row_id);
+CREATE TABLE judgments (source TEXT NOT NULL, event_id TEXT NOT NULL, rule_id TEXT NOT NULL,
+    verdict TEXT NOT NULL, confidence REAL NOT NULL, ai_action TEXT NOT NULL, risk_score INTEGER NOT NULL,
+    mode TEXT NOT NULL, probs TEXT NOT NULL, model TEXT NOT NULL, latency_ms REAL NOT NULL,
+    judged_at TEXT NOT NULL, PRIMARY KEY (source, event_id));
+CREATE INDEX judgments_rule ON judgments (source, rule_id);
+CREATE TABLE rule_modes (source TEXT NOT NULL, rule_id TEXT NOT NULL, mode TEXT NOT NULL,
+    updated_at TEXT NOT NULL, PRIMARY KEY (source, rule_id));
+CREATE TABLE audit_log (id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+    source TEXT, rule_id TEXT, detail TEXT NOT NULL);
+CREATE TABLE feedback (source TEXT NOT NULL, event_id TEXT NOT NULL, label TEXT NOT NULL, analyst TEXT,
+    received_at TEXT NOT NULL, PRIMARY KEY (source, event_id));
+"""
+
+
+def _user_version(path) -> int:
+    con = sqlite3.connect(path)
+    try:
+        return con.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        con.close()
+
+
+def test_new_db_gets_schema_version(tmp_path):
+    Store(tmp_path / "s.db").close()
+    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 1
+
+
+def test_unversioned_db_is_adopted(tmp_path):
+    db = tmp_path / "s.db"
+    con = sqlite3.connect(db)
+    con.executescript(V0_SCHEMA)
+    con.execute("INSERT INTO judgments VALUES ('generic','e1','1','fp',0.9,'none',10,'observe','{}','m',1.0,"
+                "'2026-11-18T00:00:00+00:00')")
+    con.commit()
+    con.close()
+    s = Store(db)
+    assert s.get_judgment("generic", "e1").alert_time is None
+    s.save_judgment(dataclasses.replace(rec("e2"), alert_time=T0))
+    assert s.get_judgment("generic", "e2").alert_time == T0
+    s.close()
+    assert _user_version(db) == 1
+    Store(db).close()  # opening again is a no-op
+
+
+def test_newer_schema_is_refused(tmp_path):
+    db = tmp_path / "s.db"
+    Store(db).close()
+    con = sqlite3.connect(db)
+    con.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    con.commit()
+    con.close()
+    with pytest.raises(SchemaError, match="newer version of siem-with-llm"):
+        Store(db)
+
+
+def test_alert_time_round_trips(tmp_path):
+    s = Store(tmp_path / "s.db")
+    t = datetime(2026, 11, 17, 23, 59, tzinfo=timezone(timedelta(hours=9)))
+    s.save_judgment(dataclasses.replace(rec("e1"), alert_time=t))
+    assert s.get_judgment("generic", "e1").alert_time == t
+    assert s.judgments_since(T0 - timedelta(days=1))[0].alert_time == t

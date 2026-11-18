@@ -187,3 +187,18 @@ def test_output_uses_configured_labels(tmp_path):
     put(store, "e1")
     w.process_once()
     assert sink.records[0]["verdict_label"] == "label from config"
+
+
+def test_judgment_keeps_alert_time(tmp_path):
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [ListSink()])
+    t = "2026-11-18T00:59:00+09:00"
+    store.enqueue("generic", "e1", "31103", {"id": "e1", "rule_id": "31103", "timestamp": t}, NOW)
+    store.enqueue("generic", "old", "31103", {"id": "old", "rule_id": "31103", "timestamp": t},
+                  NOW - timedelta(hours=1))
+    store.enqueue("generic", "bad", "31103", {"rule_id": "31103"}, NOW)  # no id: mapping fails
+    w.process_once()
+    expected = datetime.fromisoformat(t)
+    assert store.get_judgment("generic", "e1").alert_time == expected
+    old = store.get_judgment("generic", "old")
+    assert old.verdict == "unjudged" and old.alert_time == expected
+    assert store.get_judgment("generic", "bad").alert_time is None

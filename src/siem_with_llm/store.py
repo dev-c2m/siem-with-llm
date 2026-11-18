@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS judgments (
     model TEXT NOT NULL,
     latency_ms REAL NOT NULL,
     judged_at TEXT NOT NULL,
+    alert_time TEXT,
     PRIMARY KEY (source, event_id)
 );
 CREATE INDEX IF NOT EXISTS judgments_rule ON judgments (source, rule_id);
@@ -65,6 +66,13 @@ CREATE TABLE IF NOT EXISTS feedback (
     PRIMARY KEY (source, event_id)
 );
 """
+
+
+SCHEMA_VERSION = 1  # PRAGMA user_version; 0 is a database from before versions existed
+
+
+class SchemaError(Exception):
+    """The database was made by a newer version of siem-with-llm."""
 
 
 def _ts(dt: datetime) -> str:
@@ -96,12 +104,14 @@ class JudgmentRecord:
     model: str
     latency_ms: float
     judged_at: datetime
+    alert_time: datetime | None = None  # the alert's own time, e.g. to find its daily index
 
 
 def _judgment(r: sqlite3.Row) -> JudgmentRecord:
     return JudgmentRecord(r["source"], r["event_id"], r["rule_id"], r["verdict"], r["confidence"],
                           r["ai_action"], r["risk_score"], r["mode"], json.loads(r["probs"]), r["model"],
-                          r["latency_ms"], datetime.fromisoformat(r["judged_at"]))
+                          r["latency_ms"], datetime.fromisoformat(r["judged_at"]),
+                          datetime.fromisoformat(r["alert_time"]) if r["alert_time"] else None)
 
 
 class Store:
@@ -110,9 +120,28 @@ class Store:
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         with self._lock:
+            version = self._db.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                self._db.close()
+                raise SchemaError(f"{path} was made by a newer version of siem-with-llm "
+                                  f"(schema {version}, this version reads {SCHEMA_VERSION})")
             self._db.execute("PRAGMA secure_delete=ON")  # deleted raw events are zeroed on disk too
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
+            if version < SCHEMA_VERSION:
+                self._migrate()
+
+    def _migrate(self) -> None:
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            cols = {r["name"] for r in self._db.execute("PRAGMA table_info(judgments)")}
+            if "alert_time" not in cols:  # databases from v0.0.x
+                self._db.execute("ALTER TABLE judgments ADD COLUMN alert_time TEXT")
+            self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
 
     def close(self) -> None:
         with self._lock:
@@ -185,9 +214,11 @@ class Store:
         def run(db):
             db.execute(
                 "INSERT OR REPLACE INTO judgments (source, event_id, rule_id, verdict, confidence, ai_action, "
-                "risk_score, mode, probs, model, latency_ms, judged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "risk_score, mode, probs, model, latency_ms, judged_at, alert_time) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (rec.source, rec.event_id, rec.rule_id, rec.verdict, rec.confidence, rec.ai_action, rec.risk_score,
-                 rec.mode, json.dumps(rec.probs), rec.model, rec.latency_ms, rec.judged_at.isoformat()))
+                 rec.mode, json.dumps(rec.probs), rec.model, rec.latency_ms, rec.judged_at.isoformat(),
+                 rec.alert_time.isoformat() if rec.alert_time else None))
             db.execute("UPDATE events SET status = 'done', raw = NULL WHERE source = ? AND event_id = ?",
                        (rec.source, rec.event_id))
         self._tx(run)
