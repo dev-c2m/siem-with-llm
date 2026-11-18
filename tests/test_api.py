@@ -145,9 +145,11 @@ def make_keyless(tmp_path):
 
 def test_keyless_service_rejects_browser_origin(tmp_path):
     app = make_keyless(tmp_path)
-    status, _, _ = app.handle("POST", "/v1/events/generic",
-                              {"Host": "127.0.0.1:8787", "Origin": "https://attacker.example"}, json.dumps(EV).encode())
+    status, _, body = app.handle("POST", "/v1/events/generic",
+                                 {"Host": "127.0.0.1:8787", "Origin": "https://attacker.example"},
+                                 json.dumps(EV).encode())
     assert status == 403 and app.store.pending_count() == 0
+    assert "ingest key" in json.loads(body)["detail"]
 
 
 @pytest.mark.parametrize("host", ["attacker.example", "attacker.example:8787", "192.0.2.10:8787"])

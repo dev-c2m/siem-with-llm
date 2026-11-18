@@ -57,7 +57,9 @@ def _denied(access: str) -> Response | None:
     if access == "unauthorized":
         return _json(401, {"error": "unauthorized"})
     if access == "forbidden":
-        return _json(403, {"error": "forbidden"})
+        return _json(403, {"error": "forbidden",
+                           "detail": "this service has no ingest key, so it accepts only local requests without "
+                                     "an Origin header; set an ingest key to accept other hosts or browsers"})
     return None
 
 
@@ -90,7 +92,7 @@ class ServiceApp:
         self.verdict_labels = verdict_labels
 
     def access(self, headers: MappingABC[str, str]) -> str:
-        """"ok", "unauthorized" (missing or wrong key) or "forbidden" (browser request to a keyless service)."""
+        """Returns "ok", "unauthorized" (missing or wrong key) or "forbidden" (browser request to a keyless service)."""
         headers = {k.lower(): v for k, v in headers.items()}
         if not self.api_key:
             # Without a key only local tools may call: a web page open in a browser on this machine sends
