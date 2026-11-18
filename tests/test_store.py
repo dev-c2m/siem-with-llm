@@ -83,3 +83,11 @@ def test_feedback_label(tmp_path):
     s = Store(tmp_path / "s.db")
     s.upsert_feedback("generic", "e1", "fp", None, T0)
     assert s.feedback_label("generic", "e1") == "fp" and s.feedback_label("generic", "e2") is None
+
+
+def test_judgments_since(tmp_path):
+    s = Store(tmp_path / "s.db")
+    t0 = datetime(2026, 11, 18, 1, 0, tzinfo=timezone.utc)
+    for i, dt in enumerate((t0, t0 + timedelta(seconds=1, microseconds=500), t0 + timedelta(minutes=10))):
+        s.save_judgment(JudgmentRecord("wazuh", f"e{i}", "31103", "fp", 0.9, "none", 0, "observe", {}, "m", 1.0, dt))
+    assert [r.event_id for r in s.judgments_since(t0 + timedelta(seconds=1))] == ["e1", "e2"]

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import random
 import threading
+from datetime import datetime, timedelta, timezone
+from collections.abc import Iterable
 from collections.abc import Mapping as MappingABC
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -14,10 +16,10 @@ from .backends.openai_compat import OpenAICompatBackend
 from .config import Config, ServiceConfig, check_bind_security
 from .engine import Judge
 from .enrich import Enricher, load_partner_cidrs
-from .mapping import load_mapping
+from .mapping import Mapping, load_mapping
 from .metrics import Counters
 from .modes import RuleModes
-from .outputs import build_sinks
+from .outputs import OutputSink, build_sinks, output_record
 from .questions import load_pack
 from .store import Store
 from .worker import Worker
@@ -35,6 +37,29 @@ def build_judge(cfg: Config, seed: int | None = None, env: MappingABC[str, str] 
                  concurrency=int(cfg.llm.concurrency), rng=random.Random(seed))
 
 
+def with_indexer_sources(outputs: Iterable[dict], mappings: dict[str, Mapping]) -> tuple[dict, ...]:
+    """A wazuh_indexer output without `sources` gets the sources whose mapping is for Wazuh alerts."""
+    wazuh = [name for name, m in mappings.items() if m.source_siem == "wazuh"]
+    return tuple(dict(o, sources=wazuh) if o.get("type") == "wazuh_indexer" and "sources" not in o else o
+                 for o in outputs)
+
+
+def replay_recent(store: Store, sinks: Iterable[OutputSink], now: datetime) -> int:
+    """Hands judgments from the last replay_window_s to sinks that keep a retry queue in memory.
+
+    Their queue is lost on restart; writing again is safe because those writes are idempotent.
+    """
+    n = 0
+    for sink in sinks:
+        window = getattr(sink, "replay_window_s", None)
+        if not window:
+            continue
+        for rec in store.judgments_since(now - timedelta(seconds=window)):
+            sink.write(output_record(rec))
+            n += 1
+    return n
+
+
 def open_store(svc: ServiceConfig) -> Store:
     Path(svc.db_path).parent.mkdir(parents=True, exist_ok=True)
     return Store(svc.db_path)
@@ -49,7 +74,7 @@ class Service:
         self.cfg = cfg
         mappings = {name: load_mapping(path) for name, path in cfg.sources.items()}
         judge = build_judge(cfg, env=env)
-        sinks = build_sinks(cfg.outputs, env)
+        sinks = build_sinks(with_indexer_sources(cfg.outputs, mappings), env)
         try:
             self.store = open_store(svc)
         except Exception:
@@ -78,6 +103,12 @@ class Service:
         n = self.store.reset_processing()
         if n:
             log.info("requeued %d events left in processing by the previous run", n)
+        try:
+            n = replay_recent(self.store, self._sinks, datetime.now(timezone.utc))
+            if n:
+                log.info("re-sent %d recent judgments to outputs with a retry queue", n)
+        except Exception:  # noqa: BLE001 - a failed replay must not stop the service
+            log.exception("could not re-send recent judgments")
         svc = self.cfg.service
         self._http = make_http_server(self.app, svc.host, int(svc.port))
         worker = threading.Thread(target=self.worker.run, args=(self._stop,), name="siem-with-llm-worker",

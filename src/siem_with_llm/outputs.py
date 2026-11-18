@@ -130,7 +130,7 @@ class SyslogSink:
 
 INDEXER_PASSWORD_ENV = "SIEM_WITH_LLM_INDEXER_PASSWORD"
 _INDEXER_OPTIONS = ("index_pattern", "write_to_alert", "judgment_index", "ca_cert", "verify_hostname",
-                    "max_wait_s")
+                    "max_wait_s", "sources")
 
 
 def _indexer_sink(spec: Mapping, env: Mapping[str, str]) -> OutputSink:

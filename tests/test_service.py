@@ -88,3 +88,30 @@ def test_cli_reports_database_errors(tmp_path, llm_stub, capsys):
     assert main(["modes", "list", "--config", str(cfgp)]) == 2
     err = capsys.readouterr().err
     assert err.startswith("error: ") and "Traceback" not in err
+
+
+def test_replay_recent_judgments_to_indexer_like_sinks(tmp_path):
+    from datetime import timedelta
+
+    from siem_with_llm.service import replay_recent
+
+    class Replaying:
+        name, replay_window_s = "ix", 300.0
+
+        def __init__(self):
+            self.records = []
+
+        def write(self, r):
+            self.records.append(r)
+
+    class Plain(Replaying):
+        replay_window_s = None
+
+    now = datetime(2026, 11, 18, 1, 0, tzinfo=timezone.utc)
+    store = Store(tmp_path / "s.db")
+    for eid, age in (("old", 301), ("new", 30)):
+        store.save_judgment(JudgmentRecord("wazuh", eid, "31103", "fp", 0.9, "none", 0, "observe", {}, "m", 1.0,
+                                           now - timedelta(seconds=age)))
+    ix, plain = Replaying(), Plain()
+    assert replay_recent(store, [ix, plain], now) == 1
+    assert [r["event_id"] for r in ix.records] == ["new"] and plain.records == []

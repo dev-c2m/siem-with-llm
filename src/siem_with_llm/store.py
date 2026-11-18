@@ -98,6 +98,12 @@ class JudgmentRecord:
     judged_at: datetime
 
 
+def _judgment(r: sqlite3.Row) -> JudgmentRecord:
+    return JudgmentRecord(r["source"], r["event_id"], r["rule_id"], r["verdict"], r["confidence"],
+                          r["ai_action"], r["risk_score"], r["mode"], json.loads(r["probs"]), r["model"],
+                          r["latency_ms"], datetime.fromisoformat(r["judged_at"]))
+
+
 class Store:
     def __init__(self, path: str | Path):
         self._lock = threading.Lock()
@@ -188,12 +194,14 @@ class Store:
 
     def get_judgment(self, source: str, event_id: str) -> JudgmentRecord | None:
         rows = self._query("SELECT * FROM judgments WHERE source = ? AND event_id = ?", (source, event_id))
-        if not rows:
-            return None
-        r = rows[0]
-        return JudgmentRecord(r["source"], r["event_id"], r["rule_id"], r["verdict"], r["confidence"],
-                              r["ai_action"], r["risk_score"], r["mode"], json.loads(r["probs"]), r["model"],
-                              r["latency_ms"], datetime.fromisoformat(r["judged_at"]))
+        return _judgment(rows[0]) if rows else None
+
+    def judgments_since(self, since: datetime) -> list[JudgmentRecord]:
+        # judged_at is stored with isoformat(), which drops zero microseconds; compare from the whole second
+        # in SQL (still uses string order) and exactly in Python.
+        rows = self._query("SELECT * FROM judgments WHERE judged_at >= ? ORDER BY judged_at",
+                           (since.replace(microsecond=0).isoformat(),))
+        return [rec for rec in map(_judgment, rows) if rec.judged_at >= since]
 
     def get_mode(self, source: str, rule_id: str) -> str | None:
         rows = self._query("SELECT mode FROM rule_modes WHERE source = ? AND rule_id = ?", (source, rule_id))
