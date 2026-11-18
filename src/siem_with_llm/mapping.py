@@ -5,6 +5,8 @@ A mapping file maps Alert field names to source field paths; nested fields use d
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass, fields as dc_fields
 from datetime import datetime
 from pathlib import Path
@@ -23,13 +25,29 @@ class MappingError(ValueError):
     """Invalid mapping file, or an event missing a required value."""
 
 
+Paths = tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class Mapping:
+    """Each field maps to one path or a list of paths; the first path with a value wins."""
+
     name: str
     source_siem: str
-    event_id: str
-    fields: dict[str, str]
+    event_id: str | Sequence[str]
+    fields: dict[str, str | Sequence[str]]
     untrusted: tuple[str, ...]
+
+
+def _paths(spec: str | Sequence[str]) -> Paths:
+    return (spec,) if isinstance(spec, str) else tuple(spec)
+
+
+def _load_paths(name: str, spec: object, path: Path) -> Paths:
+    items = spec if isinstance(spec, list) else [spec]
+    if not items or not all(isinstance(p, str) and p for p in items):
+        raise MappingError(f"{name}: paths must be non-empty strings: {path}")
+    return tuple(items)
 
 
 def load_mapping(path: Path) -> Mapping:
@@ -55,8 +73,9 @@ def load_mapping(path: Path) -> Mapping:
     if unknown:
         raise MappingError(f"unknown fields in 'untrusted': {', '.join(sorted(unknown))}")
     return Mapping(name=str(data["name"]), source_siem=str(data["source_siem"]),
-                   event_id=str(data["event_id"]),
-                   fields={str(k): str(v) for k, v in fields.items()}, untrusted=untrusted)
+                   event_id=_load_paths("event_id", data["event_id"], path),
+                   fields={str(k): _load_paths(f"fields.{k}", v, path) for k, v in fields.items()},
+                   untrusted=untrusted)
 
 
 def _get(raw: dict, path: str) -> Any:
@@ -68,6 +87,14 @@ def _get(raw: dict, path: str) -> Any:
     if cur is None or (isinstance(cur, str) and cur.strip() == ""):
         return None
     return cur
+
+
+def _first(raw: dict, spec: str | Sequence[str]) -> Any:
+    for p in _paths(spec):
+        v = _get(raw, p)
+        if v is not None:
+            return v
+    return None
 
 
 def _to_int(v: Any) -> int | None:
@@ -85,6 +112,9 @@ def _to_int(v: Any) -> int | None:
     return int(f) if f.is_integer() else None
 
 
+_BASIC_OFFSET = re.compile(r"([+-])(\d{2})(\d{2})$")
+
+
 def _to_datetime(v: Any) -> datetime | None:
     if isinstance(v, datetime):
         return v
@@ -93,6 +123,7 @@ def _to_datetime(v: Any) -> datetime | None:
     s = str(v).strip()
     if s.endswith(("Z", "z")):
         s = s[:-1] + "+00:00"
+    s = _BASIC_OFFSET.sub(r"\1\2:\3", s)  # Python 3.10 cannot parse "+0000" (Wazuh writes it)
     try:
         return datetime.fromisoformat(s)
     except ValueError:
@@ -100,12 +131,12 @@ def _to_datetime(v: Any) -> datetime | None:
 
 
 def normalize(raw: dict, mapping: Mapping) -> Alert:
-    event_id = _get(raw, mapping.event_id)
+    event_id = _first(raw, mapping.event_id)
     if event_id is None:
-        raise MappingError(f"no event_id (path '{mapping.event_id}')")
+        raise MappingError(f"no event_id (path '{', '.join(_paths(mapping.event_id))}')")
     values: dict[str, Any] = {}
     for name, path in mapping.fields.items():
-        v = _get(raw, path)
+        v = _first(raw, path)
         if name in INT_FIELDS:
             values[name] = _to_int(v)
         elif name == "timestamp":
