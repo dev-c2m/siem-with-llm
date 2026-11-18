@@ -32,7 +32,7 @@ class LLMConfig:
     model: str = ""
     api_key_env: str = "SIEM_WITH_LLM_API_KEY"
     timeout_s: float = 30.0
-    concurrency: int = 4
+    concurrency: int | str = "auto"  # "auto": ask the LLM server for its slot count
     top_logprobs: int = 20
 
     def api_key(self, env: Mapping[str, str] | None = None) -> str | None:
@@ -132,8 +132,9 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     llm: LLMConfig = _build(LLMConfig, llm_values, "llm")
     if not str(llm.base_url).startswith(("http://", "https://")):
         raise ConfigError(f"llm.base_url must start with http:// or https://: {llm.base_url}")
-    if int(llm.concurrency) < 1:
-        raise ConfigError("llm.concurrency must be at least 1")
+    c = llm.concurrency
+    if c != "auto" and (isinstance(c, bool) or not isinstance(c, int) or c < 1):
+        raise ConfigError(f"llm.concurrency must be auto or a whole number of at least 1, got {c!r}")
 
     if "mapping" in data:
         raise ConfigError("'mapping' was replaced by 'sources': write sources: {generic: <mapping file>}")

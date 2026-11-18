@@ -28,14 +28,31 @@ from .worker import Worker
 log = logging.getLogger(__name__)
 
 
+DEFAULT_CONCURRENCY = 4
+
+
+def resolve_concurrency(value: int | str, backend: OpenAICompatBackend) -> int:
+    """A number is used as is; "auto" asks the LLM server how many requests it runs at once."""
+    if value != "auto":
+        return int(value)
+    slots = backend.discover_slots()
+    if slots is None:
+        log.info("could not read the LLM server's slot count; using %d (set llm.concurrency to change it)",
+                 DEFAULT_CONCURRENCY)
+        return DEFAULT_CONCURRENCY
+    log.info("LLM server reports %d slots", slots)
+    return slots
+
+
 def build_judge(cfg: Config, seed: int | None = None, env: MappingABC[str, str] | None = None) -> Judge:
-    """Builds the judge from the config. Asks the LLM server for its model name but works without it."""
+    """Builds the judge from the config. Asks the LLM server for its model name and slots but works without."""
     backend = OpenAICompatBackend(cfg.llm.base_url, model=cfg.llm.model, api_key=cfg.llm.api_key(env),
                                   timeout_s=float(cfg.llm.timeout_s), top_logprobs=int(cfg.llm.top_logprobs))
     backend.discover_model_name()
+    concurrency = resolve_concurrency(cfg.llm.concurrency, backend)
     enricher = Enricher(load_block_exempt_cidrs(cfg.block_exempt_cidrs_file), window_s=cfg.src_window_s)
     return Judge(load_pack(cfg.question_pack), backend, enricher, cfg.policy,
-                 concurrency=int(cfg.llm.concurrency), rng=random.Random(seed))
+                 concurrency=concurrency, rng=random.Random(seed))
 
 
 def with_indexer_sources(outputs: Iterable[dict], mappings: dict[str, Mapping]) -> tuple[dict, ...]:
@@ -87,7 +104,8 @@ class Service:
         self.counters = Counters()
         self._sinks = sinks
         self.worker = Worker(self.store, judge, mappings, self.modes, sinks, self.counters,
-                             max_age_s=int(svc.max_age_s),
+                             # two rounds per batch keep the server's slots busy while a batch is saved
+                             batch_size=2 * judge.concurrency, max_age_s=int(svc.max_age_s),
                              verdict_labels=cfg.verdict_labels)
         self.app = ServiceApp(self.store, mappings, self.modes, self.counters, svc.ingest_key(env),
                               max_body_bytes=int(svc.max_body_bytes), max_queue=int(svc.max_queue),

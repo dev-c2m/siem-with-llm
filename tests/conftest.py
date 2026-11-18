@@ -18,6 +18,8 @@ class LLMStub:
         self.headers: list[dict] = []
         self._handler = lambda req: (200, DEFAULT_BODY)
         self.models_body: bytes | None = None  # GET /v1/models response; None means 404
+        self.props_body: bytes | None = None  # GET /props response (llama.cpp); None means 404
+        self.get_paths: list[str] = []
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -38,14 +40,16 @@ class LLMStub:
                 self.wfile.write(out)
 
             def do_GET(self):  # noqa: N802
-                if self.path != "/v1/models" or stub.models_body is None:
+                stub.get_paths.append(self.path)
+                body = {"/v1/models": stub.models_body, "/props": stub.props_body}.get(self.path)
+                if body is None:
                     self.send_error(404)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(stub.models_body)))
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(stub.models_body)
+                self.wfile.write(body)
 
             def log_message(self, *args):
                 pass

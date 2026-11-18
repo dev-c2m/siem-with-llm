@@ -115,3 +115,40 @@ def test_replay_recent_judgments_to_indexer_like_sinks(tmp_path):
     ix, plain = Replaying(), Plain()
     assert replay_recent(store, [ix, plain], now) == 1
     assert [r["event_id"] for r in ix.records] == ["new"] and plain.records == []
+
+
+def _auto_cfg(tmp_path, llm_url, concurrency="auto"):
+    text = write_cfg(tmp_path, llm_url).read_text(encoding="utf-8").replace("concurrency: 2", f"concurrency: {concurrency}")
+    p = tmp_path / "auto.yaml"
+    p.write_text(text, encoding="utf-8")
+    return load_config(p, env={})
+
+
+def test_concurrency_auto_uses_the_servers_slots(tmp_path, llm_stub, caplog):
+    llm_stub.props_body = json.dumps({"total_slots": 3}).encode()
+    with caplog.at_level("INFO"):
+        svc = Service(_auto_cfg(tmp_path, llm_stub.url), env={})
+    try:
+        assert svc.worker.judge.concurrency == 3 and svc.worker.batch_size == 6
+        assert "LLM server reports 3 slots" in caplog.text
+    finally:
+        svc.stop()
+
+
+def test_concurrency_auto_falls_back(tmp_path, llm_stub, caplog):
+    with caplog.at_level("INFO"):
+        svc = Service(_auto_cfg(tmp_path, llm_stub.url), env={})
+    try:
+        assert svc.worker.judge.concurrency == 4 and svc.worker.batch_size == 8
+        assert "using 4" in caplog.text
+    finally:
+        svc.stop()
+
+
+def test_numeric_concurrency_does_not_ask_the_server(tmp_path, llm_stub):
+    llm_stub.props_body = json.dumps({"total_slots": 8}).encode()
+    svc = Service(_auto_cfg(tmp_path, llm_stub.url, concurrency=3), env={})
+    try:
+        assert svc.worker.judge.concurrency == 3 and "/props" not in llm_stub.get_paths
+    finally:
+        svc.stop()

@@ -2,6 +2,8 @@ import json
 import math
 import time
 
+import pytest
+
 from siem_with_llm.backends.fake import FakeBackend
 from siem_with_llm.backends.openai_compat import OpenAICompatBackend
 
@@ -83,3 +85,19 @@ def test_fake_backend():
 
     r = FakeBackend(boom).probe(MSGS)
     assert r.p_yes is None and r.error == "down"
+
+
+def test_discover_slots_reads_llama_props(llm_stub):
+    llm_stub.props_body = json.dumps({"total_slots": 6, "build_info": "b1"}).encode()
+    assert OpenAICompatBackend(llm_stub.url).discover_slots() == 6
+
+
+@pytest.mark.parametrize("props", [None, b"{}", b'{"total_slots": 0}', b'{"total_slots": "4"}',
+                                   b'{"total_slots": true}', b"not json", b"[]"])
+def test_discover_slots_is_none_when_unknown(llm_stub, props):
+    llm_stub.props_body = props
+    assert OpenAICompatBackend(llm_stub.url).discover_slots() is None
+
+
+def test_discover_slots_without_a_server():
+    assert OpenAICompatBackend("http://127.0.0.1:9", timeout_s=1).discover_slots() is None
