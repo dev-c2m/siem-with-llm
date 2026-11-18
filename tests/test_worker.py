@@ -1,4 +1,6 @@
+import json
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from siem_with_llm.modes import PromotionConfig, RuleModes
 from siem_with_llm.policy import PolicyConfig
 from siem_with_llm.questions import load_pack
 from siem_with_llm.store import Store
+from siem_with_llm.wazuh_indexer import target_indices
 from siem_with_llm.worker import Worker
 
 ROOT = Path(__file__).parents[1]
@@ -237,3 +240,40 @@ def test_retention_zero_never_prunes(tmp_path):
         ticks.t = t
         w.process_once()
     assert calls == []
+
+
+def test_stop_mid_batch_requeues_and_never_saves_twice(tmp_path):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(msgs):
+        started.set()
+        release.wait(5)
+        return 0.99
+
+    store, _, _, w = make(tmp_path, slow, [ListSink()])
+    store.enqueue("generic", "e1", "31103", {"id": "e1", "rule_id": "31103"}, NOW)
+    t = threading.Thread(target=w.process_once)
+    t.start()
+    assert started.wait(5)
+    # The service stopped waiting for the worker and exited: the next start puts the event back in the queue.
+    restarted = Store(tmp_path / "s.db")
+    assert restarted.reset_processing() == 1 and restarted.get_judgment("generic", "e1") is None
+    # If the old worker still finishes, its judgment marks the requeued event done, so it is not judged again.
+    release.set()
+    t.join(5)
+    assert restarted.get_judgment("generic", "e1") is not None and restarted.pending_count() == 0
+
+
+def test_wazuh_offset_time_reaches_the_utc_day_index(tmp_path):
+    raw = json.loads((ROOT / "tests/fixtures/wazuh/accesslog.json").read_text(encoding="utf-8"))
+    raw["timestamp"] = "2026-11-18T08:59:59.999+0900"  # Wazuh's format; 23:59:59.999 UTC the day before
+    sink = ListSink()
+    store = Store(tmp_path / "s.db")
+    judge = Judge(load_pack(ROOT / "question_packs" / "web.yaml"), FakeBackend(lambda m: 0.99), Enricher([]),
+                  PolicyConfig())
+    w = Worker(store, judge, {"wazuh": load_mapping(ROOT / "mappings" / "wazuh.yaml")},
+               RuleModes(store, PromotionConfig()), [sink], Counters(), now=lambda: NOW)
+    store.enqueue("wazuh", str(raw["id"]), raw["rule"]["id"], raw, NOW)
+    w.process_once()
+    assert target_indices("wazuh-alerts-4.x-*", sink.records[0]["alert_time"]) == \
+        "wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16"
