@@ -11,8 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 
 from .models import MODES, Alert, Decision, Enrichment, ProbeResult
+from .questions import REQUIRED_KEYS
 
-QUESTION_KEYS = ("attack", "success", "benign")
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
              cfg: PolicyConfig) -> tuple[str, float, int]:
     """(verdict, confidence, risk)."""
     blocked = is_blocked(alert, cfg)
-    results = [probes.get(k) for k in QUESTION_KEYS]
+    results = [probes.get(k) for k in REQUIRED_KEYS]  # attack, success, benign
 
     def base_risk(a: float, s: float) -> int:
         return round(100 * a * (0.5 + 0.5 * s))
