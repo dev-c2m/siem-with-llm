@@ -31,13 +31,21 @@ def _zulu(dt: datetime) -> str:
     return dt.replace(tzinfo=None).isoformat() + "Z"
 
 
+def _alert_zulu(dt: datetime | None) -> str | None:
+    """The alert's own time can be anything a sender wrote, e.g. year 1 at +09:00, which has no UTC form."""
+    try:
+        return _zulu(dt) if dt else None
+    except OverflowError:
+        return None
+
+
 def output_record(rec: JudgmentRecord, labels: Mapping[str, str] = DEFAULT_VERDICT_LABELS) -> dict:
     return {
         "event_id": rec.event_id, "source": rec.source, "rule_id": rec.rule_id, "verdict": rec.verdict,
         "confidence": _round(rec.confidence), "ai_action": rec.ai_action, "risk_score": rec.risk_score,
         "mode": rec.mode, "probs": {k: _round(v) for k, v in rec.probs.items()}, "model": rec.model,
         "judged_at": _zulu(rec.judged_at), "verdict_label": labels.get(rec.verdict, rec.verdict),
-        "alert_time": _zulu(rec.alert_time) if rec.alert_time else None,
+        "alert_time": _alert_zulu(rec.alert_time),
     }
 
 
