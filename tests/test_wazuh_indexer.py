@@ -1,0 +1,161 @@
+import json
+import logging
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from siem_with_llm.outputs import ai_fields
+from siem_with_llm.wazuh_indexer import WazuhIndexerSink
+
+REC = {"event_id": "1793610025.112971", "source": "wazuh", "rule_id": "31103", "verdict": "tp_failed",
+       "confidence": 0.98, "ai_action": "none", "risk_score": 50, "mode": "observe",
+       "probs": {"attack": 0.98, "success": 0.01, "benign": 0.0}, "model": "m", "judged_at": "2026-11-18T00:00:00Z"}
+
+
+class FakeIndexer:
+    """Minimal OpenSearch stand-in: records requests, answers with queued statuses and update counts."""
+
+    def __init__(self):
+        self.requests = []
+        self.status = []
+        self.updated = []
+        me = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _any(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                me.requests.append({"method": self.command, "path": self.path, "headers": dict(self.headers.items()),
+                                    "json": json.loads(body) if body else None})
+                status = me.status.pop(0) if me.status else 200
+                out = json.dumps({"updated": me.updated.pop(0) if me.updated else 1, "result": "created"}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            do_POST = do_PUT = _any
+
+            def log_message(self, *args):
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, s):
+        self.t += s
+
+
+@pytest.fixture
+def indexer():
+    ix = FakeIndexer()
+    yield ix
+    ix.srv.shutdown()
+    ix.srv.server_close()
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+def sink(ix, clock=None, password="pw", **kw):
+    return WazuhIndexerSink(ix.url, "svc", password, clock=clock or Clock(), start_thread=False, **kw)
+
+
+def test_ai_fields_drop_identity_keys():
+    assert set(ai_fields(REC)) == {"verdict", "confidence", "ai_action", "risk_score", "mode", "probs", "model",
+                                   "judged_at"}
+
+
+def test_updates_alert_with_ai_only(indexer):
+    s = sink(indexer)
+    s.write(REC)
+    assert s.process_due() == 1
+    r = indexer.requests[0]
+    assert r["method"] == "POST" and r["path"].startswith("/wazuh-alerts-4.x-*/_update_by_query?conflicts=proceed")
+    assert r["json"]["query"] == {"term": {"id": "1793610025.112971"}}
+    assert r["json"]["script"]["source"] == "ctx._source.ai = params.ai"
+    assert r["json"]["script"]["params"]["ai"] == ai_fields(REC)
+    assert r["headers"]["Authorization"].startswith("Basic ")
+    assert s.name == f"wazuh_indexer:127.0.0.1:{indexer.srv.server_address[1]}"
+
+
+def test_retries_until_indexed(indexer, clock):
+    indexer.updated = [0, 0, 1]
+    s = sink(indexer, clock=clock)
+    s.write(REC)
+    assert s.process_due() == 0
+    clock.advance(1.9)
+    assert s.process_due() == 0 and len(indexer.requests) == 1
+    clock.advance(0.2)
+    assert s.process_due() == 0 and len(indexer.requests) == 2
+    clock.advance(5.0)
+    assert s.process_due() == 1 and len(indexer.requests) == 3 and s.pending == 0
+
+
+def test_gives_up_after_max_wait(indexer, clock, caplog):
+    caplog.set_level(logging.WARNING)
+    indexer.updated = [0] * 100
+    s = sink(indexer, clock=clock, max_wait_s=30)
+    s.write(REC)
+    for _ in range(20):
+        s.process_due()
+        clock.advance(10)
+    assert "gave up" in caplog.text and "1793610025.112971" in caplog.text and s.pending == 0
+
+
+def test_auth_failure_is_retried_without_leaking_secret(indexer, clock, caplog):
+    caplog.set_level(logging.DEBUG)
+    indexer.status = [401, 200]
+    fake = "-".join(["s3cret", "value"])
+    s = sink(indexer, clock, fake)
+    s.write(REC)
+    assert s.process_due() == 0
+    clock.advance(2.1)
+    assert s.process_due() == 1
+    assert "s3cret" not in caplog.text and "Basic" not in caplog.text and "401" in caplog.text
+
+
+def test_connection_failure_is_retried(clock, caplog):
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False, timeout_s=1)
+    s.write(REC)
+    assert s.process_due() == 0 and s.pending == 1
+
+
+def test_separate_index_mode(indexer):
+    s = sink(indexer, write_to_alert=False)
+    s.write(REC)
+    assert s.process_due() == 1
+    r = indexer.requests[0]
+    assert r["method"] == "PUT" and r["path"] == "/siem-with-llm-judgments/_doc/1793610025.112971"
+    assert r["json"]["ai"] == ai_fields(REC) and r["json"]["event_id"] == REC["event_id"]
+
+
+def test_queue_is_bounded(indexer, caplog):
+    caplog.set_level(logging.WARNING)
+    s = sink(indexer, max_pending=3)
+    for i in range(5):
+        s.write(dict(REC, event_id=f"e{i}"))
+    assert s.pending == 3 and "dropped" in caplog.text
+
+
+def test_background_thread_delivers(indexer):
+    s = WazuhIndexerSink(indexer.url, "svc", "pw", poll_s=0.05)
+    s.write(REC)
+    for _ in range(100):
+        if indexer.requests:
+            break
+        threading.Event().wait(0.02)
+    s.close()
+    assert len(indexer.requests) == 1
