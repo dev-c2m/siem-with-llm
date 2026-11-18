@@ -223,6 +223,21 @@ class Store:
                        (rec.source, rec.event_id))
         self._tx(run)
 
+    def prune(self, before: datetime) -> dict[str, int]:
+        """Deletes finished events received and unlabeled judgments made before `before`.
+
+        Feedback, labeled judgments (promotion statistics), rule modes and the audit log are kept.
+        """
+        def run(db):
+            events = db.execute("DELETE FROM events WHERE status = 'done' AND received_at < ?",
+                                (_ts(before),)).rowcount
+            judgments = db.execute(
+                "DELETE FROM judgments WHERE judged_at < ? AND NOT EXISTS (SELECT 1 FROM feedback f "
+                "WHERE f.source = judgments.source AND f.event_id = judgments.event_id)",
+                (before.replace(microsecond=0).isoformat(),)).rowcount
+            return {"events": events, "judgments": judgments}
+        return self._tx(run)
+
     def get_judgment(self, source: str, event_id: str) -> JudgmentRecord | None:
         rows = self._query("SELECT * FROM judgments WHERE source = ? AND event_id = ?", (source, event_id))
         return _judgment(rows[0]) if rows else None

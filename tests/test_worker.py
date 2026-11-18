@@ -202,3 +202,38 @@ def test_judgment_keeps_alert_time(tmp_path):
     old = store.get_judgment("generic", "old")
     assert old.verdict == "unjudged" and old.alert_time == expected
     assert store.get_judgment("generic", "bad").alert_time is None
+
+
+class Ticks:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def _pruning_worker(tmp_path, retention_days):
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [ListSink()])
+    calls = []
+    store.prune = lambda before: calls.append(before) or {"events": 0, "judgments": 0}
+    ticks = Ticks()
+    w.retention_days, w.monotonic = retention_days, ticks
+    return w, calls, ticks
+
+
+def test_worker_prunes_at_start_and_daily(tmp_path):
+    w, calls, ticks = _pruning_worker(tmp_path, 30)
+    w.process_once()
+    ticks.t = 3600
+    w.process_once()
+    ticks.t = 86400
+    w.process_once()
+    assert calls == [NOW - timedelta(days=30)] * 2
+
+
+def test_retention_zero_never_prunes(tmp_path):
+    w, calls, ticks = _pruning_worker(tmp_path, 0)
+    for t in (0, 86400, 2 * 86400):
+        ticks.t = t
+        w.process_once()
+    assert calls == []

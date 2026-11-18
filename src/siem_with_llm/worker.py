@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
@@ -23,6 +24,7 @@ from .store import JudgmentRecord, QueuedEvent, Store
 log = logging.getLogger(__name__)
 
 STALE_SWEEP = 1000  # stale events marked unjudged per pass; cheap because no LLM call
+PRUNE_EVERY_S = 86400
 
 
 def _utcnow() -> datetime:
@@ -33,7 +35,8 @@ class Worker:
     def __init__(self, store: Store, judge: Judge, mappings: dict[str, Mapping], modes: RuleModes,
                  sinks: list[OutputSink], counters: Counters, batch_size: int = 8, max_age_s: int = 600,
                  now: Callable[[], datetime] = _utcnow,
-                 verdict_labels: dict[str, str] = DEFAULT_VERDICT_LABELS):
+                 verdict_labels: dict[str, str] = DEFAULT_VERDICT_LABELS, retention_days: int = 0,
+                 monotonic: Callable[[], float] = time.monotonic):
         self.store = store
         self.judge = judge
         self.mappings = mappings
@@ -44,6 +47,9 @@ class Worker:
         self.max_age_s = max_age_s
         self.now = now
         self.verdict_labels = verdict_labels
+        self.retention_days = retention_days
+        self.monotonic = monotonic
+        self._next_prune: float | None = None  # None: prune on the first pass
 
     def _emit(self, rec: JudgmentRecord) -> None:
         out = output_record(rec, self.verdict_labels)
@@ -83,8 +89,25 @@ class Worker:
         self.counters.add("unjudged")
         self._emit(rec)
 
+    def _maybe_prune(self, now: datetime) -> None:
+        if self.retention_days <= 0:
+            return
+        tick = self.monotonic()
+        if self._next_prune is not None and tick < self._next_prune:
+            return
+        self._next_prune = tick + PRUNE_EVERY_S
+        try:
+            counts = self.store.prune(now - timedelta(days=self.retention_days))
+        except Exception:  # noqa: BLE001 - cleanup must not stop judging
+            log.exception("could not delete old records")
+            return
+        if any(counts.values()):
+            log.info("deleted records older than %d days: %d events, %d judgments",
+                     self.retention_days, counts["events"], counts["judgments"])
+
     def process_once(self) -> int:
         now = self.now()
+        self._maybe_prune(now)
         cutoff = now - timedelta(seconds=self.max_age_s)
         stale = self.store.claim_stale(cutoff, STALE_SWEEP)
         batch = self.store.claim_batch(self.batch_size, newest_first=True)

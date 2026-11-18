@@ -169,3 +169,14 @@ def test_concurrency_must_be_auto_or_positive(tmp_path, value):
                  "question_pack: q.yaml\nsources: {generic: m.yaml}\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="concurrency"):
         load_config(p, env={})
+
+
+def test_retention_days_default_and_value(tmp_path):
+    assert _load(tmp_path, "").service.retention_days == 0
+    assert _load(tmp_path, "service: {retention_days: 90}\n").service.retention_days == 90
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "'30'", "true"])
+def test_retention_days_must_be_whole_and_not_negative(tmp_path, value):
+    with pytest.raises(ConfigError, match="retention_days"):
+        _load(tmp_path, f"service: {{retention_days: {value}}}\n")

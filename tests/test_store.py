@@ -164,3 +164,23 @@ def test_alert_time_round_trips(tmp_path):
     s.save_judgment(dataclasses.replace(rec("e1"), alert_time=t))
     assert s.get_judgment("generic", "e1").alert_time == t
     assert s.judgments_since(T0 - timedelta(days=1))[0].alert_time == t
+
+
+def test_prune_keeps_labeled_judgments_and_audit(tmp_path):
+    s = Store(tmp_path / "s.db")
+    old, new = T0 - timedelta(days=40), T0
+    for eid, at in (("e1", old), ("e2", old), ("e4", new)):
+        s.enqueue("generic", eid, "1", {"id": eid}, at)
+        s.claim_batch(1)
+        s.save_judgment(dataclasses.replace(rec(eid), judged_at=at))
+    s.enqueue("generic", "e3", "1", {"id": "e3"}, old)  # still pending
+    s.upsert_feedback("generic", "e2", "fp", "analyst", old)
+    s.add_audit(old, "someone", "set_mode", "generic", "1", {"to": "prioritize"})
+
+    counts = s.prune(T0 - timedelta(days=30))
+
+    assert counts == {"events": 2, "judgments": 1}
+    assert s.get_judgment("generic", "e1") is None and s.get_judgment("generic", "e2") is not None
+    assert s.get_judgment("generic", "e4") is not None
+    assert s.pending_count() == 1 and s.list_audit() and s.feedback_label("generic", "e2") == "fp"
+    assert s.prune(T0 - timedelta(days=30)) == {"events": 0, "judgments": 0}
