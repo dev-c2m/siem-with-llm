@@ -83,3 +83,31 @@ def test_risk_score_and_unknown_mode():
     assert decide(P(0.46, 0.30, 0.50), A(), E, CFG, "prioritize", R()).risk_score == 50
     with pytest.raises(ValueError):
         decide(P(0.5, 0.5, 0.5), A(), E, CFG, "bogus", R())
+
+
+def PF(a, s, b, f):
+    probes = P(a, s, b)
+    probes["failed"] = ProbeResult(p_yes=f, coverage=1.0, latency_ms=1.0)
+    return probes
+
+
+@pytest.mark.parametrize("probs,device_action,verdict", [
+    (PF(0.99, 0.02, 0.0, 0.95), None, "tp_failed"),       # the log shows it was blocked or did not work
+    (PF(0.99, 0.02, 0.0, 0.10), None, "uncertain"),       # no evidence either way: outcome unknown
+    (PF(0.99, 0.02, 0.0, 0.10), "deny", "tp_failed"),     # the device says it blocked the request
+    (PF(0.99, 0.95, 0.0, 0.10), None, "tp_success_suspect"),
+    (PF(0.02, 0.0, 0.9, 0.0), None, "fp"),
+])
+def test_failed_question_decides_the_outcome(probs, device_action, verdict):
+    assert decide(probs, A(device_action), E, CFG, "observe", R()).verdict == verdict
+
+
+def test_unknown_outcome_confidence_and_risk():
+    d = decide(PF(0.99, 0.02, 0.0, 0.10), A(), E, CFG, "observe", R())
+    assert d.verdict == "uncertain" and d.risk_score >= 50
+
+
+def test_unusable_failed_answer_is_uncertain():
+    probes = PF(0.99, 0.02, 0.0, 0.95)
+    probes["failed"] = ProbeResult(p_yes=None, coverage=0.0, latency_ms=1.0, error="timeout")
+    assert decide(probes, A(), E, CFG, "observe", R()).verdict == "uncertain"

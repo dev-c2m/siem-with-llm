@@ -23,7 +23,7 @@ def test_judge_cli_outputs_utf8_jsonl(tmp_path, llm_stub, capsysbinary):
     assert main(["judge", "--config", str(write_cfg(tmp_path, llm_stub.url)), "--input", str(events)]) == 0
     line = capsysbinary.readouterr().out.decode("utf-8").strip()
     rec = json.loads(line)
-    assert rec["event_id"] == "k1" and set(rec["probs"]) == {"attack", "success", "benign"}
+    assert rec["event_id"] == "k1" and set(rec["probs"]) == {"attack", "success", "failed", "benign"}
     assert rec["verdict"] == "tp_success_suspect" and rec["ai_action"] == "none"
     assert "검색" in llm_stub.requests[0]["messages"][1]["content"]
 

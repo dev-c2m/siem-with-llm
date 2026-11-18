@@ -20,6 +20,7 @@ class PolicyConfig:
     t_attack: float = 0.5
     t_success: float = 0.5
     t_benign: float = 0.7
+    t_failed: float = 0.5  # only used when the pack has the optional 'failed' question
     min_confidence: float = 0.7  # below this the verdict becomes uncertain (human review)
     min_coverage: float = 0.5  # below this P(Yes)+P(No) the answer is unusable
     auto_close_min_confidence: float = 0.95
@@ -57,7 +58,16 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
     elif b >= cfg.t_benign:  # likely attack and likely benign: contradictory, send to a human
         return "uncertain", 0.0, max(risk, 50)
     else:  # rule 6
-        verdict, conf = "tp_failed", min(a, 1 - s)
+        failed = probes.get("failed")  # optional: does the alert show that the attack did not work?
+        if failed is None:
+            verdict, conf = "tp_failed", min(a, 1 - s)
+        elif failed.p_yes is None or failed.error or failed.coverage < cfg.min_coverage:
+            return "uncertain", 0.0, max(risk, 50)
+        else:
+            f = 1.0 if blocked else failed.p_yes
+            if f < cfg.t_failed:  # an attack, but nothing shows whether it worked: a human decides
+                return "uncertain", min(a, 1 - f), max(risk, 50)
+            verdict, conf = "tp_failed", min(a, 1 - s, f)
     if conf < cfg.min_confidence:  # rule 7
         return "uncertain", conf, max(risk, 50)
     return verdict, conf, risk

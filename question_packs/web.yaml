@@ -1,7 +1,8 @@
-# Question pack for web attack alerts: an analyst's checklist as three Yes/No questions.
+# Question pack for web attack alerts: an analyst's checklist as Yes/No questions.
 # After changing a question, bump version and re-measure accuracy with eval.
+# "failed" is optional: without it, an attack with no success evidence counts as failed.
 name: web
-version: 2
+version: 3
 system_prompt: >-
   You are a SOC alert triage classifier.
   The <alert> block contains fields extracted by the SIEM.
@@ -17,9 +18,14 @@ questions:
       including requests from known attack or scanning tools.
   - key: success
     text: >-
-      Is there evidence that the attack succeeded? For example, the server processed the
-      request and answered with HTTP 2xx instead of blocking it or returning an error,
-      or the response size is far above the baseline when the baseline is known.
+      Does the alert contain direct evidence that the attack worked, such as returned
+      database rows or file contents, the payload reflected without escaping, command output,
+      or a response size far above the baseline when the baseline is known?
+      An HTTP 2xx status or a rule name alone is not evidence of success.
+  - key: failed
+    text: >-
+      Does the alert show that the attack was blocked or did not work, such as an HTTP 4xx or
+      5xx status, a WAF or firewall deny or drop, an access-denied message, or an error?
   - key: benign
     text: >-
       Does the request look like normal user input or browsing that only resembles an

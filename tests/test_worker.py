@@ -42,8 +42,8 @@ class BrokenSink:
         pass
 
 
-def by_question(a, s, b):
-    answers = {"attack": a, "success": s, "benign": b}
+def by_question(a, s, b, f=0.99):
+    answers = {"attack": a, "success": s, "benign": b, "failed": f}
     texts = {q.text: q.key for q in load_pack(ROOT / "question_packs" / "web.yaml").questions}
     return lambda msgs: answers[next(k for t, k in texts.items() if t in msgs[-1]["content"])]
 
