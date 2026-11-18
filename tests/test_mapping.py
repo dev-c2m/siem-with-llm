@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -35,6 +36,31 @@ def test_integral_floats_are_ints():
     m = load_mapping(GENERIC)
     a = normalize({"id": "a3", "rule_id": "1", "resp_bytes": 1234.0, "status": "200.0", "level": 7.5}, m)
     assert (a.resp_bytes, a.status, a.level) == (1234, 200, None)
+
+
+def test_fallback_paths():
+    m = Mapping(name="t", source_siem="wazuh", event_id="id",
+                fields={"rule_id": "rule.id", "src_ip": ["data.srcip", "data.transaction.client_ip"]}, untrusted=())
+    a = normalize({"id": "e1", "rule": {"id": "1"}, "data": {"transaction": {"client_ip": "192.0.2.7"}}}, m)
+    b = normalize({"id": "e2", "rule": {"id": "1"},
+                   "data": {"srcip": "192.0.2.8", "transaction": {"client_ip": "192.0.2.9"}}}, m)
+    assert (a.src_ip, b.src_ip) == ("192.0.2.7", "192.0.2.8")
+
+
+def test_fallback_paths_from_yaml(tmp_path):
+    p = tmp_path / "m.yaml"
+    head = "name: t\nsource_siem: x\nevent_id: id\nfields:\n"
+    p.write_text(head + "  rule_id: [rule.id, rid]\n", encoding="utf-8")
+    assert normalize({"id": "e", "rid": 5}, load_mapping(p)).rule_id == "5"
+    p.write_text(head + "  rule_id: [rule.id, 3]\n", encoding="utf-8")
+    with pytest.raises(MappingError, match="rule_id"):
+        load_mapping(p)
+
+
+def test_timestamp_without_colon_offset():
+    m = load_mapping(GENERIC)
+    a = normalize({"id": "a", "rule_id": "1", "timestamp": "2026-11-02T09:00:25.584+0000"}, m)
+    assert a.timestamp == datetime(2026, 11, 2, 9, 0, 25, 584000, tzinfo=timezone.utc)
 
 
 def test_bad_mapping_file_raises(tmp_path):
