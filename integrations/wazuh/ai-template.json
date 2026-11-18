@@ -1,0 +1,48 @@
+{
+  "order": 1,
+  "index_patterns": [
+    "wazuh-alerts-4.x-*"
+  ],
+  "mappings": {
+    "properties": {
+      "ai": {
+        "properties": {
+          "verdict": {
+            "type": "keyword"
+          },
+          "confidence": {
+            "type": "float"
+          },
+          "ai_action": {
+            "type": "keyword"
+          },
+          "risk_score": {
+            "type": "integer"
+          },
+          "mode": {
+            "type": "keyword"
+          },
+          "probs": {
+            "properties": {
+              "attack": {
+                "type": "float"
+              },
+              "success": {
+                "type": "float"
+              },
+              "benign": {
+                "type": "float"
+              }
+            }
+          },
+          "model": {
+            "type": "keyword"
+          },
+          "judged_at": {
+            "type": "date"
+          }
+        }
+      }
+    }
+  }
+}

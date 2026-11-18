@@ -1,0 +1,23 @@
+{
+  "cluster_permissions": [],
+  "index_permissions": [
+    {
+      "index_patterns": [
+        "wazuh-alerts-4.x-*"
+      ],
+      "allowed_actions": [
+        "read",
+        "indices:data/write/update/byquery"
+      ]
+    },
+    {
+      "index_patterns": [
+        "siem-with-llm-judgments"
+      ],
+      "allowed_actions": [
+        "index",
+        "create_index"
+      ]
+    }
+  ]
+}
