@@ -38,11 +38,11 @@ def _percentile(values: Sequence[float], q: float) -> float:
     return s[rank - 1]
 
 
-def _as_label(verdict: str) -> str:
+def as_label(verdict: str) -> str:
     return "tp_success" if verdict == "tp_success_suspect" else verdict
 
 
-def _group(label: str) -> str:
+def label_group(label: str) -> str:
     return "tp" if label.startswith("tp_") else label
 
 
@@ -66,8 +66,8 @@ def evaluate(judgments: Sequence[Judgment], labels: Mapping[str, str]) -> EvalRe
             n_escalated += 1
             continue
         judged += 1
-        correct3 += _as_label(verdict) == label
-        correct2 += _group(_as_label(verdict)) == _group(label)
+        correct3 += as_label(verdict) == label
+        correct2 += label_group(as_label(verdict)) == label_group(label)
         if verdict == "fp":
             fp_total += 1
             fp_correct += label == "fp"

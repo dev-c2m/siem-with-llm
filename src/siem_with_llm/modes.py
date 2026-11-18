@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from .evaluate import ESCALATED, _as_label, _group, is_missed_tp
+from .evaluate import ESCALATED, as_label, label_group, is_missed_tp
 from .models import MODES
 from .store import Store
 
@@ -68,8 +68,8 @@ class RuleModes:
     def stats(self, source: str, rule_id: str) -> RuleStats:
         pairs = self.store.labeled_pairs(source, rule_id)
         compared = [(v, lab) for v, lab in pairs if v not in _NOT_COMPARED]
-        agree3 = sum(_as_label(v) == lab for v, lab in compared)
-        agree2 = sum(_group(_as_label(v)) == _group(lab) for v, lab in compared)
+        agree3 = sum(as_label(v) == lab for v, lab in compared)
+        agree2 = sum(label_group(as_label(v)) == label_group(lab) for v, lab in compared)
         fp_labels = [lab for v, lab in pairs if v == "fp"]
         fp_precision = (sum(lab == "fp" for lab in fp_labels) / len(fp_labels)) if fp_labels else None
         missed = sum(is_missed_tp(v, lab) for v, lab in pairs)
