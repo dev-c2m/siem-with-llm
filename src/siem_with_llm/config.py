@@ -138,7 +138,8 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
         raise ConfigError(f"llm.concurrency must be auto or a whole number of at least 1, got {c!r}")
 
     if "mapping" in data:
-        raise ConfigError("'mapping' was replaced by 'sources': write sources: {generic: <mapping file>}")
+        raise ConfigError("'mapping' was replaced by 'sources': remove 'mapping' and list each mapping file "
+                          "under sources, e.g. sources: {generic: <mapping file>}")
     enrich = _section(data, "enrich")
     sources = _sources(data, under_base)
     outputs = _outputs(data, under_base)
@@ -163,6 +164,8 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
 
 def _service(values: dict, under_base) -> ServiceConfig:
     values = dict(values)
+    if "batch_size" in values:
+        raise ConfigError("service.batch_size was removed: the batch now follows llm.concurrency; delete it")
     values["db_path"] = under_base(values.get("db_path") or "siem-with-llm.db")
     svc: ServiceConfig = _build(ServiceConfig, values, "service")
     try:

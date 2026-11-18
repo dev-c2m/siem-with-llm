@@ -142,12 +142,13 @@ def test_pinned_observe_source_must_exist(tmp_path):
 
 
 def test_top_level_mapping_is_rejected(tmp_path):
-    with pytest.raises(ConfigError, match="sources"):
+    # the old example config had both; the message must say to delete 'mapping', not to add sources
+    with pytest.raises(ConfigError, match="remove 'mapping'.*sources"):
         _load(tmp_path, "mapping: m.yaml\n")
 
 
 def test_batch_size_is_rejected(tmp_path):
-    with pytest.raises(ConfigError, match="batch_size"):
+    with pytest.raises(ConfigError, match="batch_size was removed.*llm.concurrency"):
         _load(tmp_path, "service: {batch_size: 8}\n")
 
 
