@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
+from .config import LOOPBACK_HOSTS
 from .feedback import record_feedback
 from .mapping import Mapping, normalize
 from .metrics import Counters, render_prometheus
@@ -39,6 +40,25 @@ def _json(status: int, obj) -> Response:
 
 class _BadRequest(Exception):
     pass
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if host is None:  # HTTP/1.0 clients may send no Host
+        return True
+    host = host.strip().lower()
+    if host.startswith("["):
+        name = host[1:host.find("]")] if "]" in host else host[1:]
+    else:
+        name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return name in LOOPBACK_HOSTS
+
+
+def _denied(access: str) -> Response | None:
+    if access == "unauthorized":
+        return _json(401, {"error": "unauthorized"})
+    if access == "forbidden":
+        return _json(403, {"error": "forbidden"})
+    return None
 
 
 def _parse_body(body: bytes) -> list:
@@ -69,17 +89,22 @@ class ServiceApp:
         self.now = now
         self.verdict_labels = verdict_labels
 
-    def authorized(self, headers: MappingABC[str, str]) -> bool:
+    def access(self, headers: MappingABC[str, str]) -> str:
+        """"ok", "unauthorized" (missing or wrong key) or "forbidden" (browser request to a keyless service)."""
         headers = {k.lower(): v for k, v in headers.items()}
         if not self.api_key:
-            return True
+            # Without a key only local tools may call: a web page open in a browser on this machine sends
+            # an Origin, and a DNS-rebinding page sends its own Host name.
+            if "origin" in headers or not _is_loopback_host(headers.get("host")):
+                return "forbidden"
+            return "ok"
         given = headers.get("x-api-key")
         auth = headers.get("authorization", "")
         if given is None and auth[:7].lower() == "bearer ":
             given = auth[7:].strip()
-        if not given:
-            return False
-        return hmac.compare_digest(given.encode("utf-8"), self.api_key.encode("utf-8"))
+        if not given or not hmac.compare_digest(given.encode("utf-8"), self.api_key.encode("utf-8")):
+            return "unauthorized"
+        return "ok"
 
     def handle(self, method: str, path: str, headers: MappingABC[str, str], body: bytes) -> Response:
         try:
@@ -98,8 +123,9 @@ class ServiceApp:
                 return _json(405, {"error": "method not allowed"})
             return _json(200, {"status": "ok", "pending": self.store.pending_count()})
 
-        if not self.authorized(headers):
-            return _json(401, {"error": "unauthorized"})
+        denied = _denied(self.access(headers))
+        if denied:
+            return denied
         if len(body) > self.max_body_bytes:
             return _json(413, {"error": "body too large"})
 
@@ -195,8 +221,11 @@ def make_http_server(app: ServiceApp, host: str, port: int) -> ThreadingHTTPServ
             except ValueError:
                 self._send(*_json(400, {"error": "invalid Content-Length"}), close=True)
                 return
-            if self.path.split("?", 1)[0].strip("/") != "healthz" and not app.authorized(dict(self.headers.items())):
-                self._send(*_json(401, {"error": "unauthorized"}), close=True)  # before reading the body
+            denied = None
+            if self.path.split("?", 1)[0].strip("/") != "healthz":
+                denied = _denied(app.access(dict(self.headers.items())))
+            if denied:
+                self._send(*denied, close=True)  # before reading the body
                 return
             if length > app.max_body_bytes:
                 self._send(*_json(413, {"error": "body too large"}), close=True)  # the body is never read
