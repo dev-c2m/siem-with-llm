@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS feedback (
 
 
 SCHEMA_VERSION = 1  # PRAGMA user_version; 0 is a database from before versions existed
+PRUNE_CHUNK = 10000  # rows per transaction, so ingest is never blocked for long
 
 
 class SchemaError(Exception):
@@ -164,6 +165,9 @@ class Store:
 
     def enqueue(self, source: str, event_id: str, rule_id: str, raw: dict, received_at: datetime) -> bool:
         def run(db):
+            # A judgment outlives its event when old events are pruned; it still marks the alert as seen.
+            if db.execute("SELECT 1 FROM judgments WHERE source = ? AND event_id = ?", (source, event_id)).fetchone():
+                return False
             cur = db.execute(
                 "INSERT OR IGNORE INTO events (source, event_id, rule_id, raw, received_at, status) "
                 "VALUES (?, ?, ?, ?, ?, 'pending')",
@@ -223,22 +227,27 @@ class Store:
                        (rec.source, rec.event_id))
         self._tx(run)
 
-    def prune(self, before: datetime) -> dict[str, int]:
+    def prune(self, before: datetime, chunk: int = PRUNE_CHUNK) -> dict[str, int]:
         """Deletes finished events received and unlabeled judgments made before `before`.
 
         Feedback, labeled judgments (promotion statistics), rule modes and the audit log are kept, and so
         are auto-closed fp judgments: a late tp label on one must still find it to demote the rule.
         """
-        def run(db):
-            events = db.execute("DELETE FROM events WHERE status = 'done' AND received_at < ?",
-                                (_ts(before),)).rowcount
-            judgments = db.execute(
-                "DELETE FROM judgments WHERE judged_at < ? AND NOT (mode = 'auto_close' AND verdict = 'fp') "
-                "AND NOT EXISTS (SELECT 1 FROM feedback f "
-                "WHERE f.source = judgments.source AND f.event_id = judgments.event_id)",
-                (before.replace(microsecond=0).isoformat(),)).rowcount
-            return {"events": events, "judgments": judgments}
-        return self._tx(run)
+        events = ("DELETE FROM events WHERE row_id IN (SELECT row_id FROM events "
+                  "WHERE status = 'done' AND received_at < ? LIMIT ?)", _ts(before))
+        judgments = ("DELETE FROM judgments WHERE rowid IN (SELECT rowid FROM judgments WHERE judged_at < ? "
+                     "AND NOT (mode = 'auto_close' AND verdict = 'fp') AND NOT EXISTS (SELECT 1 FROM feedback f "
+                     "WHERE f.source = judgments.source AND f.event_id = judgments.event_id) LIMIT ?)",
+                     before.replace(microsecond=0).isoformat())
+        counts = {}
+        for name, (sql, cutoff) in (("events", events), ("judgments", judgments)):
+            counts[name] = 0
+            while True:
+                n = self._tx(lambda db: db.execute(sql, (cutoff, chunk)).rowcount)
+                counts[name] += n
+                if n < chunk:
+                    break
+        return counts
 
     def get_judgment(self, source: str, event_id: str) -> JudgmentRecord | None:
         rows = self._query("SELECT * FROM judgments WHERE source = ? AND event_id = ?", (source, event_id))

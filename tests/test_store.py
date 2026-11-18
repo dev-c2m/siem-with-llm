@@ -197,3 +197,30 @@ def test_prune_keeps_auto_closed_fp_judgments(tmp_path):
         s.save_judgment(dataclasses.replace(rec(eid), judged_at=old, mode=mode, verdict=verdict))
     assert s.prune(T0 - timedelta(days=30))["judgments"] == 2
     assert s.get_judgment("generic", "closed") is not None
+
+
+def test_prune_deletes_in_short_transactions(tmp_path):
+    # a long first prune must not hold the store lock that ingest needs
+    s = Store(tmp_path / "s.db")
+    old = T0 - timedelta(days=40)
+    for i in range(5):
+        s.enqueue("generic", f"e{i}", "1", {"id": i}, old)
+        s.claim_batch(1)
+        s.save_judgment(dataclasses.replace(rec(f"e{i}"), judged_at=old))
+    calls = []
+    real = s._tx
+    s._tx = lambda fn: calls.append(1) or real(fn)
+    assert s.prune(T0 - timedelta(days=30), chunk=2) == {"events": 5, "judgments": 5}
+    assert len(calls) >= 6
+
+
+def test_judged_event_is_not_queued_again_after_its_event_is_pruned(tmp_path):
+    s = Store(tmp_path / "s.db")
+    old = T0 - timedelta(days=40)
+    s.enqueue("generic", "e1", "1", {"id": "e1"}, old)
+    s.claim_batch(1)
+    s.save_judgment(dataclasses.replace(rec("e1", verdict="fp"), judged_at=old))
+    s.upsert_feedback("generic", "e1", "fp", "analyst", old)
+    s.prune(T0 - timedelta(days=30))
+    assert s.enqueue("generic", "e1", "1", {"id": "e1"}, T0) is False
+    assert s.pending_count() == 0
