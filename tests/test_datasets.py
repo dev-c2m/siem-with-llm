@@ -34,3 +34,22 @@ def test_sizes_and_injection_labels():
     assert len(rows("synthetic-web.jsonl")) == 12
     inj = rows("injection-web.jsonl")
     assert len(inj) == 5 and all(r["label"] != "fp" for r in inj)
+
+
+def test_wazuh_lab_dataset():
+    import re
+
+    text = (ROOT / "datasets" / "wazuh-lab.jsonl").read_text(encoding="utf-8")
+    m = load_mapping(ROOT / "mappings" / "wazuh.yaml")
+    rs = rows("wazuh-lab.jsonl")
+    assert len({r["id"] for r in rs}) == len(rs)
+    counts = {label: sum(r["label"] == label for r in rs) for label in LABELS}
+    assert min(counts.values()) >= 20, counts
+    for r in rs:
+        a = normalize(r, m)
+        assert a.timestamp.tzinfo is not None and a.rule_id and a.src_ip
+    for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text):
+        assert any(ipaddress.ip_address(ip) in n for n in DOC_NETS), ip
+    for bad in ("192.168.", "PHPSESSID", "user_token", "security=", "Cookie"):
+        assert bad not in text, bad
+    assert not re.search(r"[가-힣]", text)
