@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -154,4 +155,17 @@ def test_config_needs_sources(tmp_path):
     p = tmp_path / "c.yaml"
     p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="sources"):
+        load_config(p, env={})
+
+
+def test_concurrency_defaults_to_auto(tmp_path):
+    assert _load(tmp_path, "").llm.concurrency == "auto"
+
+
+@pytest.mark.parametrize("value", ["fast", 0, -1, 1.5, True])
+def test_concurrency_must_be_auto_or_positive(tmp_path, value):
+    p = tmp_path / "c.yaml"
+    p.write_text(f"llm: {{base_url: 'http://127.0.0.1:8080', concurrency: {json.dumps(value)}}}\n"
+                 "question_pack: q.yaml\nsources: {generic: m.yaml}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="concurrency"):
         load_config(p, env={})

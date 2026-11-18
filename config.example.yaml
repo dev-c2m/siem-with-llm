@@ -7,7 +7,7 @@ llm:
   model: ""                          # only if the server requires a model name
   api_key_env: SIEM_WITH_LLM_API_KEY
   timeout_s: 30
-  concurrency: 4                     # questions sent at once; match llama-server -np
+  concurrency: auto                  # requests sent at once: auto asks the server (llama.cpp /props), or a number
   top_logprobs: 20
 
 question_pack: question_packs/web.yaml

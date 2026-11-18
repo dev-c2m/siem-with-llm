@@ -47,6 +47,17 @@ class OpenAICompatBackend:
             pass
         return self.model_name
 
+    def discover_slots(self) -> int | None:
+        """How many requests the server runs at once, if it says (llama.cpp `/props` total_slots)."""
+        url = self._url.rsplit("/v1/chat/completions", 1)[0] + "/props"
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        try:
+            with _OPENER.open(urllib.request.Request(url, headers=headers), timeout=self._timeout_s) as resp:
+                slots = json.loads(resp.read()).get("total_slots")
+        except (urllib.error.URLError, OSError, ValueError, AttributeError):
+            return None
+        return slots if isinstance(slots, int) and not isinstance(slots, bool) and slots >= 1 else None
+
     def _body(self, messages: list[dict]) -> bytes:
         body: dict = {
             "messages": messages,
