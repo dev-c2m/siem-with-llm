@@ -113,3 +113,15 @@ def test_syslog_tcp_backs_off_after_connect_failure(monkeypatch):
         with pytest.raises(OSError):
             sink.write({"event_id": "e1"})
     assert len(calls) == 1 and calls[0] <= 2
+
+
+def test_build_wazuh_sink_needs_password_env():
+    spec = {"type": "wazuh_indexer", "url": "https://127.0.0.1:9201", "username": "svc"}
+    with pytest.raises(ValueError, match="SIEM_WITH_LLM_INDEXER_PASSWORD"):
+        build_sinks([spec], env={})
+    s = build_sinks([spec], env={"SIEM_WITH_LLM_INDEXER_PASSWORD": "x"})[0]
+    assert s.name == "wazuh_indexer:127.0.0.1:9201"
+    s.close()
+    s = build_sinks([dict(spec, password_env="MY_PW", write_to_alert=False, max_wait_s=5)], env={"MY_PW": "x"})[0]
+    assert s.write_to_alert is False and s.max_wait_s == 5
+    s.close()

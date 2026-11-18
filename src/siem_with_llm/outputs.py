@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import threading
 import time
@@ -127,14 +128,38 @@ class SyslogSink:
             self._close_sock()
 
 
-def build_sinks(specs: Sequence[Mapping]) -> list[OutputSink]:
+INDEXER_PASSWORD_ENV = "SIEM_WITH_LLM_INDEXER_PASSWORD"
+_INDEXER_OPTIONS = ("index_pattern", "write_to_alert", "judgment_index", "ca_cert", "verify_hostname",
+                    "max_wait_s")
+
+
+def _indexer_sink(spec: Mapping, env: Mapping[str, str]) -> OutputSink:
+    from .wazuh_indexer import WazuhIndexerSink  # imports this module
+
+    var = spec.get("password_env") or INDEXER_PASSWORD_ENV
+    password = env.get(var)
+    if not password:
+        raise ValueError(f"wazuh_indexer output: set the indexer password in the {var} environment variable")
+    options = {k: spec[k] for k in _INDEXER_OPTIONS if k in spec}
+    return WazuhIndexerSink(spec["url"], spec["username"], password, **options)
+
+
+def build_sinks(specs: Sequence[Mapping], env: Mapping[str, str] | None = None) -> list[OutputSink]:
+    env = os.environ if env is None else env
     sinks: list[OutputSink] = []
-    for spec in specs:
-        kind = spec.get("type")
-        if kind == "jsonl":
-            sinks.append(JsonlSink(Path(spec["path"])))
-        elif kind == "syslog":
-            sinks.append(SyslogSink(spec["host"], int(spec.get("port", 514)), spec.get("protocol", "udp")))
-        else:
-            raise ValueError(f"unknown output type: {kind!r} (expected jsonl or syslog)")
+    try:
+        for spec in specs:
+            kind = spec.get("type")
+            if kind == "jsonl":
+                sinks.append(JsonlSink(Path(spec["path"])))
+            elif kind == "syslog":
+                sinks.append(SyslogSink(spec["host"], int(spec.get("port", 514)), spec.get("protocol", "udp")))
+            elif kind == "wazuh_indexer":
+                sinks.append(_indexer_sink(spec, env))
+            else:
+                raise ValueError(f"unknown output type: {kind!r} (expected jsonl, syslog or wazuh_indexer)")
+    except Exception:
+        for s in sinks:
+            s.close()
+        raise
     return sinks
