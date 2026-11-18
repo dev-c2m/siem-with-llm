@@ -16,9 +16,9 @@ def test_example_service_section():
     assert cfg.promotion.min_samples == 500 and cfg.pinned_observe == frozenset()
 
 
-def test_plan1_style_config_gets_defaults(tmp_path):
+def test_minimal_config_gets_defaults(tmp_path):
     p = tmp_path / "c.yaml"
-    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n", encoding="utf-8")
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml}\n", encoding="utf-8")
     cfg = load_config(p, env={})
     assert cfg.sources == {"generic": tmp_path / "m.yaml"} and cfg.service.db_path == tmp_path / "siem-with-llm.db"
     assert cfg.outputs[0]["path"] == str(tmp_path / "output" / "judgments.jsonl")
@@ -26,7 +26,7 @@ def test_plan1_style_config_gets_defaults(tmp_path):
 
 def test_pinned_and_bad_pinned(tmp_path):
     p = tmp_path / "c.yaml"
-    base = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+    base = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml, wazuh: w.yaml}\n"
     p.write_text(base + "pinned_observe: ['generic:100', 'wazuh:5710']\n", encoding="utf-8")
     assert load_config(p, env={}).pinned_observe == frozenset({("generic", "100"), ("wazuh", "5710")})
     p.write_text(base + "pinned_observe: ['nocolon']\n", encoding="utf-8")
@@ -36,7 +36,7 @@ def test_pinned_and_bad_pinned(tmp_path):
 
 def test_remote_bind_requires_key(tmp_path):
     p = tmp_path / "c.yaml"
-    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml}\n"
                  "service: {host: 0.0.0.0}\n", encoding="utf-8")
     svc = load_config(p, env={}).service
     with pytest.raises(ConfigError, match="API key"):
@@ -47,7 +47,7 @@ def test_remote_bind_requires_key(tmp_path):
 
 def _cfg(tmp_path, outputs):
     p = tmp_path / "c.yaml"
-    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml}\n"
                  f"outputs: {outputs}\n", encoding="utf-8")
     return load_config(p, env={})
 
@@ -68,7 +68,7 @@ def test_wazuh_indexer_rejects_password_in_file(tmp_path):
 
 def test_wazuh_indexer_sources(tmp_path):
     p = tmp_path / "c.yaml"
-    base = ("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+    base = ("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\n"
             "sources: {generic: g.yaml, wazuh: w.yaml}\n")
     out = "outputs: [{type: wazuh_indexer, url: 'https://127.0.0.1:9201', username: svc, sources: %s}]\n"
     p.write_text(base + out % "[wazuh]", encoding="utf-8")
@@ -95,7 +95,7 @@ def test_indexer_defaults_to_wazuh_sources():
 def test_verdict_labels(tmp_path):
     from siem_with_llm.models import DEFAULT_VERDICT_LABELS
     p = tmp_path / "c.yaml"
-    base = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+    base = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml}\n"
     p.write_text(base, encoding="utf-8")
     assert load_config(p, env={}).verdict_labels == DEFAULT_VERDICT_LABELS
     p.write_text(base + "verdict_labels: {fp: 'not an attack'}\n", encoding="utf-8")
@@ -109,7 +109,49 @@ def test_verdict_labels(tmp_path):
 
 def test_policy_threshold_out_of_range(tmp_path):
     p = tmp_path / "c.yaml"
-    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml}\n"
                  "policy: {t_failed: 1.5}\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="t_failed"):
+        load_config(p, env={})
+
+
+MINIMAL = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml}\n"
+
+
+def _load(tmp_path, extra):
+    p = tmp_path / "c.yaml"
+    p.write_text(MINIMAL + extra, encoding="utf-8")
+    return load_config(p, env={})
+
+
+@pytest.mark.parametrize("promotion, needle", [
+    ("{min_samples: '500'}", "min_samples"), ("{min_samples: 0}", "min_samples"),
+    ("{min_samples: true}", "min_samples"), ("{min_fp_precision: 99}", "min_fp_precision"),
+    ("{min_fp_precision: 'high'}", "min_fp_precision"),
+    ("{max_missed_tp: -1}", "max_missed_tp"), ("{max_missed_tp: 1.5}", "max_missed_tp"),
+])
+def test_promotion_values_are_checked(tmp_path, promotion, needle):
+    with pytest.raises(ConfigError, match=needle):
+        _load(tmp_path, f"promotion: {promotion}\n")
+
+
+def test_pinned_observe_source_must_exist(tmp_path):
+    with pytest.raises(ConfigError, match="wauzh"):
+        _load(tmp_path, "pinned_observe: ['wauzh:31103']\n")
+
+
+def test_top_level_mapping_is_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="sources"):
+        _load(tmp_path, "mapping: m.yaml\n")
+
+
+def test_batch_size_is_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="batch_size"):
+        _load(tmp_path, "service: {batch_size: 8}\n")
+
+
+def test_config_needs_sources(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="sources"):
         load_config(p, env={})

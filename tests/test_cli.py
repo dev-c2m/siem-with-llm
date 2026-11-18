@@ -93,3 +93,29 @@ def test_newer_database_is_a_clean_error(tmp_path, llm_stub, capsys):
     con.close()
     assert main(["modes", "list", "--config", str(cfg)]) == 2
     assert "newer version of siem-with-llm" in capsys.readouterr().err
+
+
+def test_judge_picks_the_only_source(tmp_path, llm_stub, capsys):
+    events = tmp_path / "e.jsonl"
+    events.write_text(json.dumps({"id": "k1", "rule_id": "31103"}) + "\n", encoding="utf-8")
+    assert main(["judge", "--config", str(write_cfg(tmp_path, llm_stub.url)), "--input", str(events)]) == 0
+    assert json.loads(capsys.readouterr().out)["event_id"] == "k1"
+
+
+def _two_source_cfg(tmp_path, url):
+    p = write_cfg(tmp_path, url)
+    wazuh = (ROOT / "mappings/wazuh.yaml").as_posix()
+    text = p.read_text(encoding="utf-8").replace("sources:", f"sources:\n  wazuh: {wazuh}", 1)
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def test_judge_needs_source_when_several(tmp_path, llm_stub, capsys):
+    events = tmp_path / "e.jsonl"
+    events.write_text(json.dumps({"id": "k1", "rule_id": "31103"}) + "\n", encoding="utf-8")
+    cfg = _two_source_cfg(tmp_path, llm_stub.url)
+    assert main(["judge", "--config", str(cfg), "--input", str(events)]) == 2
+    assert "--source" in capsys.readouterr().err
+    assert main(["judge", "--config", str(cfg), "--input", str(events), "--source", "generic"]) == 0
+    assert main(["judge", "--config", str(cfg), "--input", str(events), "--source", "nope"]) == 2
+    assert "unknown source" in capsys.readouterr().err
