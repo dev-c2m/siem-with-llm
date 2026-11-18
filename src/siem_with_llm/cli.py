@@ -29,6 +29,7 @@ from .models import LABELS, MODES, Alert, Judgment
 from .modes import RuleModes
 from .questions import PackError
 from .service import Service, build_judge, open_store
+from .store import SchemaError
 
 
 class InputError(ValueError):
@@ -306,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.func(args)
-    except (ConfigError, MappingError, PackError, InputError, ValueError, OSError) as e:
+    except (ConfigError, MappingError, PackError, InputError, SchemaError, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     except sqlite3.Error as e:

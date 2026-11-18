@@ -68,10 +68,17 @@ class Worker:
             log.exception("auto-demote check failed: source=%s rule_id=%s event_id=%s",
                           rec.source, rec.rule_id, rec.event_id)
 
+    def _alert_time(self, q: QueuedEvent) -> datetime | None:
+        mapping = self.mappings.get(q.source)
+        try:
+            return normalize(q.raw, mapping).timestamp if mapping else None
+        except Exception:  # noqa: BLE001 - an unmappable event simply has no known time
+            return None
+
     def _unjudged(self, q: QueuedEvent, now: datetime, in_flight: set[int]) -> None:
         rec = JudgmentRecord(q.source, q.event_id, q.rule_id, "unjudged", 0.0, "none", 0,
                              self.modes.mode_for(q.source, q.rule_id), {}, self.judge.backend.model_name,
-                             0.0, now)
+                             0.0, now, self._alert_time(q))
         self._save(rec, q, in_flight)
         self.counters.add("unjudged")
         self._emit(rec)
@@ -118,7 +125,7 @@ class Worker:
                 source=q.source, event_id=q.event_id, rule_id=alert.rule_id, verdict=d.verdict,
                 confidence=d.confidence, ai_action=d.ai_action, risk_score=d.risk_score, mode=mode,
                 probs={k: p.p_yes for k, p in j.probes.items()}, model=j.model,
-                latency_ms=j.latency_ms, judged_at=judged_at)
+                latency_ms=j.latency_ms, judged_at=judged_at, alert_time=alert.timestamp)
             self._save(rec, q, in_flight)
             self.counters.add_judged(d.verdict, j.latency_ms)
             self._emit(rec)
