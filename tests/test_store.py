@@ -184,3 +184,16 @@ def test_prune_keeps_labeled_judgments_and_audit(tmp_path):
     assert s.get_judgment("generic", "e4") is not None
     assert s.pending_count() == 1 and s.list_audit() and s.feedback_label("generic", "e2") == "fp"
     assert s.prune(T0 - timedelta(days=30)) == {"events": 0, "judgments": 0}
+
+
+def test_prune_keeps_auto_closed_fp_judgments(tmp_path):
+    # an analyst may label an auto-closed alert weeks later; a tp label must still demote the rule
+    s = Store(tmp_path / "s.db")
+    old = T0 - timedelta(days=40)
+    for eid, mode, verdict in (("closed", "auto_close", "fp"), ("seen", "prioritize", "fp"),
+                               ("tp", "auto_close", "tp_failed")):
+        s.enqueue("generic", eid, "1", {"id": eid}, old)
+        s.claim_batch(1)
+        s.save_judgment(dataclasses.replace(rec(eid), judged_at=old, mode=mode, verdict=verdict))
+    assert s.prune(T0 - timedelta(days=30))["judgments"] == 2
+    assert s.get_judgment("generic", "closed") is not None

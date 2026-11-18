@@ -226,13 +226,15 @@ class Store:
     def prune(self, before: datetime) -> dict[str, int]:
         """Deletes finished events received and unlabeled judgments made before `before`.
 
-        Feedback, labeled judgments (promotion statistics), rule modes and the audit log are kept.
+        Feedback, labeled judgments (promotion statistics), rule modes and the audit log are kept, and so
+        are auto-closed fp judgments: a late tp label on one must still find it to demote the rule.
         """
         def run(db):
             events = db.execute("DELETE FROM events WHERE status = 'done' AND received_at < ?",
                                 (_ts(before),)).rowcount
             judgments = db.execute(
-                "DELETE FROM judgments WHERE judged_at < ? AND NOT EXISTS (SELECT 1 FROM feedback f "
+                "DELETE FROM judgments WHERE judged_at < ? AND NOT (mode = 'auto_close' AND verdict = 'fp') "
+                "AND NOT EXISTS (SELECT 1 FROM feedback f "
                 "WHERE f.source = judgments.source AND f.event_id = judgments.event_id)",
                 (before.replace(microsecond=0).isoformat(),)).rowcount
             return {"events": events, "judgments": judgments}
