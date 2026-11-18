@@ -1,6 +1,7 @@
 import json
 import socket
-from datetime import datetime, timezone
+import dataclasses
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -15,7 +16,7 @@ REC = JudgmentRecord("generic", "e1", "31103", "tp_failed", 0.987654, "none", 72
 def test_output_record_fields():
     r = output_record(REC)
     assert set(r) == {"event_id", "source", "rule_id", "verdict", "confidence", "ai_action", "risk_score",
-                      "mode", "probs", "model", "judged_at", "verdict_label"}
+                      "mode", "probs", "model", "judged_at", "verdict_label", "alert_time"}
     assert r["judged_at"] == "2026-11-18T00:00:00Z" and r["confidence"] == 0.9877 and r["probs"]["success"] is None
 
 
@@ -132,3 +133,12 @@ def test_verdict_label_default_and_custom():
     labels = {"tp_failed": "custom failed"}
     assert output_record(REC, labels)["verdict_label"] == "custom failed"
     assert output_record(REC, {})["verdict_label"] == "tp_failed"  # no label: the verdict itself
+
+
+@pytest.mark.parametrize("alert_time, expected", [
+    (datetime(2026, 11, 18, 0, 30, tzinfo=timezone(timedelta(hours=9))), "2026-11-17T15:30:00Z"),
+    (datetime(2026, 11, 18, 0, 30), "2026-11-18T00:30:00Z"),  # no offset: taken as UTC
+    (None, None),
+])
+def test_output_record_alert_time_is_utc(alert_time, expected):
+    assert output_record(dataclasses.replace(REC, alert_time=alert_time))["alert_time"] == expected
