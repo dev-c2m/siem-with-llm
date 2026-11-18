@@ -1,0 +1,68 @@
+{
+  "timestamp": "2026-11-02T14:34:07.596+0000",
+  "rule": {
+    "level": 7,
+    "description": "SQL injection attempt.",
+    "id": "31103",
+    "mitre": {
+      "id": [
+        "T1190"
+      ],
+      "tactic": [
+        "Initial Access"
+      ],
+      "technique": [
+        "Exploit Public-Facing Application"
+      ]
+    },
+    "firedtimes": 1,
+    "mail": false,
+    "groups": [
+      "web",
+      "accesslog",
+      "attack",
+      "sql_injection"
+    ],
+    "pci_dss": [
+      "6.5",
+      "11.4",
+      "6.5.1"
+    ],
+    "gdpr": [
+      "IV_35.7.d"
+    ],
+    "nist_800_53": [
+      "SA.11",
+      "SI.4"
+    ],
+    "tsc": [
+      "CC6.6",
+      "CC7.1",
+      "CC8.1",
+      "CC6.1",
+      "CC6.8",
+      "CC7.2",
+      "CC7.3"
+    ]
+  },
+  "agent": {
+    "id": "001",
+    "name": "web01",
+    "ip": "198.51.100.20"
+  },
+  "manager": {
+    "name": "wazuh"
+  },
+  "id": "1793630047.6150854",
+  "full_log": "192.0.2.10 - - [02/Nov/2026:14:34:05 +0000] \"GET /dvwa/vulnerabilities/xss_r/?name=student%20union%20select%20committee HTTP/1.1\" 403 162 \"-\" \"curl/8.21.0\"",
+  "decoder": {
+    "name": "web-accesslog"
+  },
+  "data": {
+    "protocol": "GET",
+    "srcip": "192.0.2.10",
+    "id": "403",
+    "url": "/dvwa/vulnerabilities/xss_r/?name=student%20union%20select%20committee"
+  },
+  "location": "/var/log/nginx/access.log"
+}

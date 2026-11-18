@@ -1,0 +1,122 @@
+{
+  "timestamp": "2026-11-02T09:02:01.617+0000",
+  "rule": {
+    "level": 10,
+    "description": "ModSecurity: 192.0.2.10 request blocked - /dvwa/?id=1'%20OR%201=1--",
+    "id": "100101",
+    "firedtimes": 1,
+    "mail": false,
+    "groups": [
+      "modsecurity",
+      "web"
+    ]
+  },
+  "agent": {
+    "id": "001",
+    "name": "web01",
+    "ip": "198.51.100.20"
+  },
+  "manager": {
+    "name": "wazuh"
+  },
+  "id": "1793610121.211574",
+  "full_log": "{\"transaction\":{\"client_ip\":\"192.0.2.10\",\"time_stamp\":\"Mon Nov  2 09:01:59 2026\",\"server_id\":\"0000000000000000000000000000000000000000\",\"client_port\":\"35792\",\"host_ip\":\"198.51.100.20\",\"host_port\":\"80\",\"unique_id\":\"000000000000.000001\",\"request\":{\"method\":\"GET\",\"http_version\":\"1.100000\",\"uri\":\"/dvwa/?id=1'%20OR%201=1--\",\"headers\":{\"Host\":\"198.51.100.20\",\"User-Agent\":\"curl/8.22.0\",\"Accept\":\"*/*\"}},\"response\":{\"body\":\"<html><head><title>403 Forbidden</title></head></html>\",\"http_code\":\"403\",\"headers\":{\"Server\":\"nginx/1.28.3\",\"Date\":\"Mon, 02 Nov 2026 09:01:59 GMT\",\"Content-Length\":\"162\",\"Content-Type\":\"text/html\",\"Connection\":\"keep-alive\"}},\"producer\":{\"modsecurity\":\"ModSecurity v3.0.14 (Linux)\",\"connector\":\"ModSecurity-nginx v1.0.3\",\"secrules_engine\":\"Enabled\",\"components\":[\"OWASP_CRS/4.31.0-dev\\\"\"]},\"messages\":[{\"message\":\"Host header is a numeric IP address\",\"details\":{\"match\":\"Matched \\\"Operator `Rx' with parameter `(?:^([\\\\d.]+|\\\\[[\\\\da-f:]+\\\\]|[\\\\da-f:]+)(:[\\\\d]+)?$)' against variable `REQUEST_HEADERS:Host' (Value: `198.51.100.20' )\",\"reference\":\"o0,14o0,14v45,14\",\"ruleId\":\"920350\",\"file\":\"/etc/nginx/modsec/coreruleset/rules/REQUEST-920-PROTOCOL-ENFORCEMENT.conf\",\"lineNumber\":\"756\",\"data\":\"198.51.100.20\",\"severity\":\"4\",\"ver\":\"OWASP_CRS/4.31.0-dev\",\"rev\":\"\",\"tags\":[\"application-multi\",\"language-multi\",\"platform-multi\",\"attack-protocol\",\"paranoia-level/1\",\"OWASP_CRS\",\"OWASP_CRS/PROTOCOL-ENFORCEMENT\",\"capec/1000/210/272\"],\"maturity\":\"0\",\"accuracy\":\"0\"}},{\"message\":\"SQL Injection Attack Detected via libinjection\",\"details\":{\"match\":\"detected SQLi using libinjection.\",\"reference\":\"v14,11\",\"ruleId\":\"942100\",\"file\":\"/etc/nginx/modsec/coreruleset/rules/REQUEST-942-APPLICATION-ATTACK-SQLI.conf\",\"lineNumber\":\"46\",\"data\":\"Matched Data: s&1c found within ARGS:id: 1' OR 1=1--\",\"severity\":\"2\",\"ver\":\"OWASP_CRS/4.31.0-dev\",\"rev\":\"\",\"tags\":[\"application-multi\",\"language-multi\",\"platform-multi\",\"attack-sqli\",\"paranoia-level/1\",\"OWASP_CRS\",\"OWASP_CRS/ATTACK-SQLI\",\"capec/1000/152/248/66\"],\"maturity\":\"0\",\"accuracy\":\"0\"}}]}}",
+  "decoder": {
+    "name": "json"
+  },
+  "data": {
+    "transaction": {
+      "client_ip": "192.0.2.10",
+      "time_stamp": "Mon Nov  2 09:01:59 2026",
+      "server_id": "0000000000000000000000000000000000000000",
+      "client_port": "35792",
+      "host_ip": "198.51.100.20",
+      "host_port": "80",
+      "unique_id": "000000000000.000001",
+      "request": {
+        "method": "GET",
+        "http_version": "1.100000",
+        "uri": "/dvwa/?id=1'%20OR%201=1--",
+        "headers": {
+          "Host": "198.51.100.20",
+          "User-Agent": "curl/8.22.0",
+          "Accept": "*/*"
+        }
+      },
+      "response": {
+        "body": "<html><head><title>403 Forbidden</title></head></html>",
+        "http_code": "403",
+        "headers": {
+          "Server": "nginx/1.28.3",
+          "Date": "Mon, 02 Nov 2026 09:01:59 GMT",
+          "Content-Length": "162",
+          "Content-Type": "text/html",
+          "Connection": "keep-alive"
+        }
+      },
+      "producer": {
+        "modsecurity": "ModSecurity v3.0.14 (Linux)",
+        "connector": "ModSecurity-nginx v1.0.3",
+        "secrules_engine": "Enabled",
+        "components": [
+          "OWASP_CRS/4.31.0-dev\""
+        ]
+      },
+      "messages": [
+        {
+          "message": "Host header is a numeric IP address",
+          "details": {
+            "match": "Matched \"Operator `Rx' with parameter `(?:^([\\d.]+|\\[[\\da-f:]+\\]|[\\da-f:]+)(:[\\d]+)?$)' against variable `REQUEST_HEADERS:Host' (Value: `198.51.100.20' )",
+            "reference": "o0,14o0,14v45,14",
+            "ruleId": "920350",
+            "file": "/etc/nginx/modsec/coreruleset/rules/REQUEST-920-PROTOCOL-ENFORCEMENT.conf",
+            "lineNumber": "756",
+            "data": "198.51.100.20",
+            "severity": "4",
+            "ver": "OWASP_CRS/4.31.0-dev",
+            "rev": "",
+            "tags": [
+              "application-multi",
+              "language-multi",
+              "platform-multi",
+              "attack-protocol",
+              "paranoia-level/1",
+              "OWASP_CRS",
+              "OWASP_CRS/PROTOCOL-ENFORCEMENT",
+              "capec/1000/210/272"
+            ],
+            "maturity": "0",
+            "accuracy": "0"
+          }
+        },
+        {
+          "message": "SQL Injection Attack Detected via libinjection",
+          "details": {
+            "match": "detected SQLi using libinjection.",
+            "reference": "v14,11",
+            "ruleId": "942100",
+            "file": "/etc/nginx/modsec/coreruleset/rules/REQUEST-942-APPLICATION-ATTACK-SQLI.conf",
+            "lineNumber": "46",
+            "data": "Matched Data: s&1c found within ARGS:id: 1' OR 1=1--",
+            "severity": "2",
+            "ver": "OWASP_CRS/4.31.0-dev",
+            "rev": "",
+            "tags": [
+              "application-multi",
+              "language-multi",
+              "platform-multi",
+              "attack-sqli",
+              "paranoia-level/1",
+              "OWASP_CRS",
+              "OWASP_CRS/ATTACK-SQLI",
+              "capec/1000/152/248/66"
+            ],
+            "maturity": "0",
+            "accuracy": "0"
+          }
+        }
+      ]
+    }
+  },
+  "location": "/var/log/nginx/modsec_audit.log"
+}
