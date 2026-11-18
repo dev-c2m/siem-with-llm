@@ -15,9 +15,12 @@ MAP = load_mapping(ROOT / "mappings" / "generic.yaml")
 
 
 def by_question(a, s, b):
+    """Fake LLM answer per question key, found by the question text the pack puts in the prompt."""
+    answers = {"attack": a, "success": s, "benign": b}
+    texts = {q.text: q.key for q in PACK.questions}
+
     def answer(msgs):
-        q = msgs[-1]["content"]
-        return a if "attack payload" in q else s if "succeeded" in q else b
+        return answers[next(k for t, k in texts.items() if t in msgs[-1]["content"])]
     return answer
 
 

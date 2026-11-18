@@ -43,7 +43,9 @@ class BrokenSink:
 
 
 def by_question(a, s, b):
-    return lambda msgs: a if "attack payload" in msgs[-1]["content"] else s if "succeeded" in msgs[-1]["content"] else b
+    answers = {"attack": a, "success": s, "benign": b}
+    texts = {q.text: q.key for q in load_pack(ROOT / "question_packs" / "web.yaml").questions}
+    return lambda msgs: answers[next(k for t, k in texts.items() if t in msgs[-1]["content"])]
 
 
 def make(tmp_path, answer, sinks, policy=PolicyConfig()):
