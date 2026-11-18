@@ -7,6 +7,15 @@ from datetime import datetime
 
 LABELS = ("tp_success", "tp_failed", "fp")
 VERDICTS = ("tp_success_suspect", "tp_failed", "fp", "uncertain", "blocked_partner_suspect", "unjudged")
+# Shown next to the verdict in outputs; `verdict_labels` in the config replaces them (e.g. in another language).
+DEFAULT_VERDICT_LABELS = {
+    "tp_success_suspect": "True positive (possible success)",
+    "tp_failed": "True positive (attack failed)",
+    "fp": "False positive",
+    "uncertain": "Needs review",
+    "blocked_partner_suspect": "Partner traffic blocked (check)",
+    "unjudged": "Not judged",
+}
 ACTIONS = ("none", "prioritize", "auto_close", "review_sample")
 MODES = ("observe", "prioritize", "auto_close")
 

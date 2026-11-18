@@ -35,6 +35,9 @@
         },
         "judged_at": {
           "type": "date"
+        },
+        "verdict_label": {
+          "type": "keyword"
         }
       }
     }

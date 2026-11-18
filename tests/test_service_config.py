@@ -90,3 +90,18 @@ def test_indexer_defaults_to_wazuh_sources():
                {"type": "wazuh_indexer", "url": "https://h", "username": "u", "sources": ["generic"]})
     got = with_indexer_sources(outputs, mappings)
     assert got[0] == outputs[0] and got[1]["sources"] == ["wz"] and got[2]["sources"] == ["generic"]
+
+
+def test_verdict_labels(tmp_path):
+    from siem_with_llm.models import DEFAULT_VERDICT_LABELS
+    p = tmp_path / "c.yaml"
+    base = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+    p.write_text(base, encoding="utf-8")
+    assert load_config(p, env={}).verdict_labels == DEFAULT_VERDICT_LABELS
+    p.write_text(base + "verdict_labels: {fp: 'not an attack'}\n", encoding="utf-8")
+    labels = load_config(p, env={}).verdict_labels
+    assert labels["fp"] == "not an attack" and labels["tp_failed"] == DEFAULT_VERDICT_LABELS["tp_failed"]
+    for bad, match in (("{nope: x}", "nope"), ("{fp: ''}", "fp"), ("[fp]", "verdict_labels")):
+        p.write_text(base + f"verdict_labels: {bad}\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match=match):
+            load_config(p, env={})

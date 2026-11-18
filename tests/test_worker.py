@@ -178,3 +178,12 @@ def test_stale_swept_first_then_newest_first(tmp_path):
     w.process_once()
     assert [(r["event_id"], r["verdict"]) for r in sink.records] == [
         ("old", "unjudged"), ("n2", "tp_failed"), ("n1", "tp_failed")]
+
+
+def test_output_uses_configured_labels(tmp_path):
+    sink = ListSink()
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    w.verdict_labels = {"tp_failed": "label from config"}
+    put(store, "e1")
+    w.process_once()
+    assert sink.records[0]["verdict_label"] == "label from config"
