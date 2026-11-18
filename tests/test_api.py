@@ -1,3 +1,4 @@
+import http.client
 import json
 import socket
 import threading
@@ -5,6 +6,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 from siem_with_llm.api import ServiceApp, make_http_server
 from siem_with_llm.mapping import load_mapping
@@ -132,3 +135,52 @@ def test_lone_surrogate_does_not_break_batch(tmp_path):
     st, out = call(app, "POST", "/v1/events/generic", body)
     assert st == 202 and out["accepted"] == 2 and [r["index"] for r in out["rejected"]] == [1]
     assert s.raw_of("generic", "e1")["url"] == "/a\ud800"
+
+
+def make_keyless(tmp_path):
+    s = Store(tmp_path / "s.db")
+    return ServiceApp(s, {"generic": load_mapping(ROOT / "mappings" / "generic.yaml")},
+                      RuleModes(s, PromotionConfig(min_samples=1)), Counters(), None, now=lambda: T0)
+
+
+def test_keyless_service_rejects_browser_origin(tmp_path):
+    app = make_keyless(tmp_path)
+    status, _, _ = app.handle("POST", "/v1/events/generic",
+                              {"Host": "127.0.0.1:8787", "Origin": "https://attacker.example"}, json.dumps(EV).encode())
+    assert status == 403 and app.store.pending_count() == 0
+
+
+@pytest.mark.parametrize("host", ["attacker.example", "attacker.example:8787", "192.0.2.10:8787"])
+def test_keyless_service_rejects_foreign_host(tmp_path, host):
+    app = make_keyless(tmp_path)
+    assert app.handle("GET", "/v1/judgments/generic/e1", {"Host": host}, b"")[0] == 403
+    assert app.handle("GET", "/metrics", {"Host": host}, b"")[0] == 403
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8787", "localhost:8787", "[::1]:8787", "localhost", "LOCALHOST", None])
+def test_keyless_service_accepts_loopback_without_origin(tmp_path, host):
+    app = make_keyless(tmp_path)
+    headers = {} if host is None else {"Host": host}
+    assert app.handle("POST", "/v1/events/generic", headers, json.dumps(EV).encode())[0] == 202
+
+
+def test_keyed_service_ignores_origin_and_host(tmp_path):
+    app, _, _ = make(tmp_path)
+    status, _, _ = app.handle("POST", "/v1/events/generic", {
+        "Host": "siem.example", "Origin": "https://siem.example", "Authorization": f"Bearer {KEY}"},
+        json.dumps(EV).encode())
+    assert status == 202
+
+
+def test_keyless_forbidden_over_a_socket_before_the_body(tmp_path):
+    app = make_keyless(tmp_path)
+    srv = make_http_server(app, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        conn.request("POST", "/v1/events/generic", body=json.dumps(EV), headers={"Origin": "https://attacker.example"})
+        assert conn.getresponse().status == 403
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert app.store.pending_count() == 0
