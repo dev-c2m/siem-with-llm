@@ -42,8 +42,11 @@ class _NotIndexedYet(Exception):
 def _error_reason(exc: urllib.error.HTTPError) -> str:
     """OpenSearch's error type and reason (e.g. the missing permission), shortened; '' if absent."""
     try:
-        err = json.loads(exc.read(4096)).get("error")
-    except (OSError, ValueError, AttributeError):
+        body = json.loads(exc.read(65536))
+        err = body.get("error")
+        if err is None and body.get("failures"):  # _update_by_query: per-document failures
+            err = body["failures"][0].get("cause")
+    except (OSError, ValueError, AttributeError, IndexError, TypeError):
         return ""
     if not isinstance(err, dict):
         return ""

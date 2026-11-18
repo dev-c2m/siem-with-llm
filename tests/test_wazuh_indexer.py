@@ -187,3 +187,16 @@ def test_error_reason_is_logged(indexer, clock, caplog):
     s.process_due()
     assert "HTTP 403" in caplog.text and "security_exception" in caplog.text
     assert "indices:data/write/bulk" in caplog.text and "outer" not in caplog.text
+
+
+def test_update_by_query_failure_reason_is_logged(indexer, clock, caplog):
+    # _update_by_query reports per-document failures in "failures", with the failure's status code.
+    caplog.set_level(logging.WARNING)
+    indexer.status = [403]
+    indexer.errors = [{"took": 3, "updated": 0, "failures": [
+        {"index": "wazuh-alerts-4.x-2026.11.18", "id": "x", "status": 403,
+         "cause": {"type": "security_exception", "reason": "no permissions for [indices:data/write/index]"}}]}]
+    s = sink(indexer, clock=clock)
+    s.write(REC)
+    s.process_due()
+    assert "security_exception" in caplog.text and "indices:data/write/index" in caplog.text
