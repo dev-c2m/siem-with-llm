@@ -9,7 +9,7 @@ ROOT = Path(__file__).parents[1]
 def write_cfg(tmp_path, url):
     text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
     text = text.replace("http://127.0.0.1:8080", url)
-    for rel in ("question_packs/web.yaml", "mappings/generic.yaml", "config/partners.example.txt"):
+    for rel in ("question_packs/web.yaml", "mappings/generic.yaml", "config/block-exempt.example.txt"):
         text = text.replace(rel, str(ROOT / rel).replace("\\", "/"))
     p = tmp_path / "cfg.yaml"
     p.write_text(text, encoding="utf-8")

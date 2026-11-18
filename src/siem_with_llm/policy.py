@@ -1,7 +1,7 @@
 """Question probabilities -> verdict, confidence, ai_action and risk score.
 
 Rule: only a high-confidence false positive (fp) is ever auto-closed. A blocked attack (tp_failed)
-may come from a partner IP, so it is never auto-closed.
+may be a block on an IP that should never be blocked, so it is never auto-closed.
 """
 
 from __future__ import annotations
@@ -38,10 +38,10 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
     def base_risk(a: float, s: float) -> int:
         return round(100 * a * (0.5 + 0.5 * s))
 
-    if enr.src_is_partner and blocked:  # rule 1
+    if enr.src_is_block_exempt and blocked:  # rule 1
         a = results[0].p_yes if results[0] and results[0].p_yes is not None else 0.0
         s = results[1].p_yes if results[1] and results[1].p_yes is not None else 0.0
-        return "blocked_partner_suspect", 1.0, max(base_risk(a, s), 50)
+        return "block_exempt_check", 1.0, max(base_risk(a, s), 50)
 
     for r in results:  # rule 2
         if r is None or r.p_yes is None or r.error or r.coverage < cfg.min_coverage:
@@ -49,8 +49,8 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
     a, s, b = (r.p_yes for r in results)  # type: ignore[union-attr]
     risk = base_risk(a, s)
 
-    if enr.src_is_partner and a >= cfg.t_attack:  # rule 3
-        return "blocked_partner_suspect", a, max(risk, 50)
+    if enr.src_is_block_exempt and a >= cfg.t_attack:  # rule 3
+        return "block_exempt_check", a, max(risk, 50)
     if a >= cfg.t_attack and s >= cfg.t_success:  # rule 4
         verdict, conf = "tp_success_suspect", min(a, s)
     elif a < cfg.t_attack:  # rule 5
@@ -79,7 +79,7 @@ def decide(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment, cfg
         raise ValueError(f"unknown mode: {mode!r} (expected one of: {', '.join(MODES)})")
     verdict, conf, risk = _verdict(probes, alert, enr, cfg)
 
-    if verdict == "blocked_partner_suspect":
+    if verdict == "block_exempt_check":
         action = "prioritize"
     elif mode == "observe":
         action = "none"

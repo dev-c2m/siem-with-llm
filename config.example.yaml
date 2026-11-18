@@ -12,7 +12,7 @@ llm:
 
 question_pack: question_packs/web.yaml
 mapping: mappings/generic.yaml
-partner_cidrs_file: config/partners.example.txt   # partner and internal ranges; leave empty if none
+block_exempt_cidrs_file: config/block-exempt.example.txt   # IPs excluded from blocking; leave empty if none
 
 enrich:
   src_window_s: 300   # window (seconds) for counting alerts per source IP
@@ -78,5 +78,5 @@ pinned_observe: []         # rules that always stay in observe, e.g. ["generic:1
 #   tp_failed: True positive (attack failed)
 #   fp: False positive
 #   uncertain: Needs review
-#   blocked_partner_suspect: Partner traffic blocked (check)
+#   block_exempt_check: Block-exempt IP (check)
 #   unjudged: Not judged

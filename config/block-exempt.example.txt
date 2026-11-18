@@ -1,0 +1,3 @@
+# IPs and ranges excluded from blocking (e.g. on the WAF or firewall), one CIDR or IP per line.
+# Alerts from these are never auto-closed: a block on them, or an attack from them, goes to a human.
+198.51.100.0/28

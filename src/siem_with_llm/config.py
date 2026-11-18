@@ -61,7 +61,7 @@ class Config:
     llm: LLMConfig
     question_pack: Path
     mapping: Path
-    partner_cidrs_file: Path | None
+    block_exempt_cidrs_file: Path | None
     policy: PolicyConfig
     src_window_s: int = 300
     service: ServiceConfig | None = None  # always set by load_config
@@ -149,7 +149,7 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
         llm=llm,
         question_pack=rel("question_pack"),  # type: ignore[arg-type]
         mapping=mapping,  # type: ignore[arg-type]
-        partner_cidrs_file=rel("partner_cidrs_file", required=False),
+        block_exempt_cidrs_file=rel("block_exempt_cidrs_file", required=False),
         policy=_build(PolicyConfig, _section(data, "policy"), "policy"),
         src_window_s=int(enrich.get("src_window_s", 300)),
         service=_service(_section(data, "service"), under_base),

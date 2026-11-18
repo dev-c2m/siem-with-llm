@@ -1,4 +1,4 @@
-"""Adds context to an alert: partner range, alerts per source, response size ratio."""
+"""Adds context to an alert: block-exempt range, alerts per source, response size ratio."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ MAX_PER_SOURCE = 10_000  # the count saturates here; bounds memory under a flood
 SWEEP_EVERY = 1000
 
 
-def load_partner_cidrs(path: Path | None) -> list[Network]:
+def load_block_exempt_cidrs(path: Path | None) -> list[Network]:
     """One CIDR or IP per line. `#` starts a comment, blank lines are ignored. A bare IP is /32 (/128)."""
     if path is None:
         return []
@@ -32,8 +32,8 @@ def load_partner_cidrs(path: Path | None) -> list[Network]:
 
 
 class Enricher:
-    def __init__(self, partner_networks: list[Network], window_s: int = 300):
-        self._nets = list(partner_networks)
+    def __init__(self, exempt_networks: list[Network], window_s: int = 300):
+        self._nets = list(exempt_networks)
         self._window = timedelta(seconds=window_s)
         self._seen: dict[str, list[datetime]] = {}  # sorted timestamps per source IP
         self._latest: datetime | None = None
@@ -43,7 +43,7 @@ class Enricher:
     def tracked_sources(self) -> int:
         return len(self._seen)
 
-    def _is_partner(self, src_ip: str | None) -> bool:
+    def _is_block_exempt(self, src_ip: str | None) -> bool:
         if not src_ip:
             return False
         try:
@@ -85,4 +85,4 @@ class Enricher:
         if alert.resp_bytes is not None and alert.baseline_bytes:
             ratio = alert.resp_bytes / alert.baseline_bytes
         return Enrichment(resp_ratio=ratio, src_alert_count=self._count(alert.src_ip, ts),
-                          src_is_partner=self._is_partner(alert.src_ip))
+                          src_is_block_exempt=self._is_block_exempt(alert.src_ip))

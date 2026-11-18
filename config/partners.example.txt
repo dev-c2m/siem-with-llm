@@ -1,2 +1,0 @@
-# Partner and internal ranges, one CIDR or IP per line. Blocked alerts from these are never auto-closed.
-198.51.100.0/28

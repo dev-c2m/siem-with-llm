@@ -15,7 +15,7 @@ from .api import ServiceApp, make_http_server
 from .backends.openai_compat import OpenAICompatBackend
 from .config import Config, ServiceConfig, check_bind_security
 from .engine import Judge
-from .enrich import Enricher, load_partner_cidrs
+from .enrich import Enricher, load_block_exempt_cidrs
 from .mapping import Mapping, load_mapping
 from .metrics import Counters
 from .models import DEFAULT_VERDICT_LABELS
@@ -33,7 +33,7 @@ def build_judge(cfg: Config, seed: int | None = None, env: MappingABC[str, str] 
     backend = OpenAICompatBackend(cfg.llm.base_url, model=cfg.llm.model, api_key=cfg.llm.api_key(env),
                                   timeout_s=float(cfg.llm.timeout_s), top_logprobs=int(cfg.llm.top_logprobs))
     backend.discover_model_name()
-    enricher = Enricher(load_partner_cidrs(cfg.partner_cidrs_file), window_s=cfg.src_window_s)
+    enricher = Enricher(load_block_exempt_cidrs(cfg.block_exempt_cidrs_file), window_s=cfg.src_window_s)
     return Judge(load_pack(cfg.question_pack), backend, enricher, cfg.policy,
                  concurrency=int(cfg.llm.concurrency), rng=random.Random(seed))
 

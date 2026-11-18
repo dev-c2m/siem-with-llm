@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from siem_with_llm.enrich import Enricher, load_partner_cidrs
+from siem_with_llm.enrich import Enricher, load_block_exempt_cidrs
 from siem_with_llm.models import Alert
 
 T0 = datetime(2026, 11, 18, 0, 0, tzinfo=timezone.utc)
@@ -13,23 +13,23 @@ def alert(eid, src, ts, resp=None, base=None):
                  resp_bytes=resp, baseline_bytes=base)
 
 
-def test_partner_cidrs(tmp_path):
+def test_block_exempt_cidrs(tmp_path):
     p = tmp_path / "p.txt"
-    p.write_text("# partners\n198.51.100.0/28\n\n192.0.2.5\n", encoding="utf-8")
-    nets = load_partner_cidrs(p)
+    p.write_text("# exempt\n198.51.100.0/28\n\n192.0.2.5\n", encoding="utf-8")
+    nets = load_block_exempt_cidrs(p)
     e = Enricher(nets)
-    assert e.enrich(alert("a", "198.51.100.3", T0)).src_is_partner
-    assert e.enrich(alert("b", "192.0.2.5", T0)).src_is_partner
-    assert not e.enrich(alert("c", "203.0.113.1", T0)).src_is_partner
-    assert not e.enrich(alert("d", "not-an-ip", T0)).src_is_partner
-    assert load_partner_cidrs(None) == []
+    assert e.enrich(alert("a", "198.51.100.3", T0)).src_is_block_exempt
+    assert e.enrich(alert("b", "192.0.2.5", T0)).src_is_block_exempt
+    assert not e.enrich(alert("c", "203.0.113.1", T0)).src_is_block_exempt
+    assert not e.enrich(alert("d", "not-an-ip", T0)).src_is_block_exempt
+    assert load_block_exempt_cidrs(None) == []
 
 
 def test_invalid_cidr_line_reports_line_number(tmp_path):
     p = tmp_path / "p.txt"
     p.write_text("198.51.100.0/28\nnot-an-ip\n", encoding="utf-8")
     with pytest.raises(ValueError, match="line 2"):
-        load_partner_cidrs(p)
+        load_block_exempt_cidrs(p)
 
 
 def test_src_alert_count_window():
