@@ -15,6 +15,7 @@ from .questions import Question, QuestionPack
 UNKNOWN = "unknown"
 UNTRUSTED_TAG = "untrusted_attacker_controlled"
 _SEE_UNTRUSTED = "see_untrusted_block"
+MAX_UNTRUSTED_CHARS = 1000
 
 
 def _trusted(alert: Alert, name: str) -> str:
@@ -30,7 +31,10 @@ def _trusted(alert: Alert, name: str) -> str:
 def _untrusted(value: object) -> str:
     if value is None:
         return UNKNOWN
-    return json.dumps(str(value), ensure_ascii=False).replace("</", "<\\/")
+    s = str(value)
+    if len(s) > MAX_UNTRUSTED_CHARS:
+        s = s[:MAX_UNTRUSTED_CHARS] + "...[truncated]"
+    return json.dumps(s, ensure_ascii=False).replace("</", "<\\/")
 
 
 def render_alert(alert: Alert, enr: Enrichment) -> str:

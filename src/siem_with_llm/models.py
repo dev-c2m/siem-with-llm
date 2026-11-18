@@ -32,6 +32,7 @@ class Alert:
     ip_reputation: str | None = None
     asset: str | None = None
     device_action: str | None = None
+    log: str | None = None  # raw log line; only ever shown as untrusted
     untrusted_fields: tuple[str, ...] = ()
     raw: dict = field(default_factory=dict, compare=False, hash=False, repr=False)
 

@@ -73,3 +73,15 @@ def test_build_messages():
     msgs = build_messages(pack, "<alert>x</alert>", pack.questions[0])
     assert msgs[0] == {"role": "system", "content": pack.system_prompt}
     assert msgs[1]["role"] == "user" and msgs[1]["content"].endswith(pack.questions[0].text)
+
+
+def test_untrusted_values_are_truncated():
+    text = render_alert(mk(url="/a?" + "x" * 5000), ENR)
+    line = next(ln for ln in text.splitlines() if ln.startswith("url="))
+    assert len(line) < 1100 and line.endswith('...[truncated]"')
+
+
+def test_log_field_is_rendered_untrusted():
+    text = render_alert(mk(log="GET /x HTTP/1.1 403", untrusted_fields=("url", "log")), ENR)
+    assert 'log="GET /x HTTP/1.1 403"' in text.split("<untrusted_attacker_controlled>")[1]
+    assert "GET /x HTTP" not in render_alert(mk(log="GET /x HTTP/1.1 403"), ENR)
