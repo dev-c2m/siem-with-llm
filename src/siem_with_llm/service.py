@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 
 DEFAULT_CONCURRENCY = 4
+MAX_AUTO_CONCURRENCY = 64  # one thread per slot: a misreporting server must not get thousands
 
 
 def resolve_concurrency(value: int | str, backend: OpenAICompatBackend) -> int:
@@ -40,6 +41,10 @@ def resolve_concurrency(value: int | str, backend: OpenAICompatBackend) -> int:
         log.info("could not read the LLM server's slot count; using %d (set llm.concurrency to change it)",
                  DEFAULT_CONCURRENCY)
         return DEFAULT_CONCURRENCY
+    if slots > MAX_AUTO_CONCURRENCY:
+        log.warning("LLM server reports %d slots; using %d (set llm.concurrency to change it)",
+                    slots, MAX_AUTO_CONCURRENCY)
+        return MAX_AUTO_CONCURRENCY
     log.info("LLM server reports %d slots", slots)
     return slots
 
