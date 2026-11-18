@@ -142,3 +142,9 @@ def test_verdict_label_default_and_custom():
 ])
 def test_output_record_alert_time_is_utc(alert_time, expected):
     assert output_record(dataclasses.replace(REC, alert_time=alert_time))["alert_time"] == expected
+
+
+@pytest.mark.parametrize("when", [datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=9))),
+                                  datetime(9999, 12, 31, 23, 0, tzinfo=timezone(timedelta(hours=-1)))])
+def test_alert_time_outside_the_utc_range_is_dropped(when):
+    assert output_record(dataclasses.replace(REC, alert_time=when))["alert_time"] is None
