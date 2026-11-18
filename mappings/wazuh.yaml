@@ -1,0 +1,25 @@
+# Mapping for Wazuh 4.x alerts (alerts.json format), as sent by integrations/wazuh/.
+# Where a value lives depends on the decoder (web access log, ModSecurity audit JSON, nginx error log),
+# so some fields list several paths; the first one with a value wins.
+name: wazuh
+source_siem: wazuh
+event_id: id
+fields:
+  rule_id: rule.id
+  level: rule.level
+  description: rule.description
+  timestamp: timestamp
+  src_ip: [data.srcip, data.transaction.client_ip]
+  dst: [data.transaction.host_ip, agent.ip]
+  asset: agent.name
+  method: [data.protocol, data.transaction.request.method]
+  url: [data.url, data.transaction.request.uri]
+  user_agent: data.transaction.request.headers.User-Agent
+  status: [data.id, data.transaction.response.http_code]
+  resp_bytes: data.transaction.response.headers.Content-Length
+  # Wazuh has no device action field; a ModSecurity block shows up as status 403.
+  # Add "403" to policy.blocked_actions to treat it as blocked.
+  device_action: [data.id, data.transaction.response.http_code]
+  log: full_log
+# Custom rules can put the request URI into rule.description, so it is attacker-controlled too.
+untrusted: [description, method, url, user_agent, log]

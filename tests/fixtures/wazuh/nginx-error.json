@@ -1,0 +1,47 @@
+{
+  "timestamp": "2026-11-02T09:00:25.606+0000",
+  "rule": {
+    "level": 7,
+    "description": "ModSecurity rejected a query",
+    "id": "31333",
+    "mitre": {
+      "id": [
+        "T1083"
+      ],
+      "tactic": [
+        "Discovery"
+      ],
+      "technique": [
+        "File and Directory Discovery"
+      ]
+    },
+    "firedtimes": 1,
+    "mail": false,
+    "groups": [
+      "nginx",
+      "web",
+      "modsecurity"
+    ],
+    "gpg13": [
+      "10.1"
+    ]
+  },
+  "agent": {
+    "id": "001",
+    "name": "web01",
+    "ip": "198.51.100.20"
+  },
+  "manager": {
+    "name": "wazuh"
+  },
+  "id": "1793610025.116638",
+  "full_log": "2026/11/02 09:00:24 [error] 11684#11684: *25 [client 192.0.2.10] ModSecurity: Access denied with code 403 (phase 2). Matched \"Operator `Ge' with parameter `5' against variable `TX:BLOCKING_INBOUND_ANOMALY_SCORE' (Value: `18' ) [file \"/etc/nginx/modsec/coreruleset/rules/REQUEST-949-BLOCKING-EVALUATION.conf\"] [line \"222\"] [id \"949110\"] [rev \"\"] [msg \"Inbound Anomaly Score Exceeded (Total Score: 18)\"] [data \"\"] [severity \"0\"] [ver \"OWASP_CRS/4.31.0-dev\"] [maturity \"0\"] [accuracy \"0\"] [tag \"anomaly-evaluation\"] [tag \"OWASP_CRS\"] [hostname \"198.51.100.20\"] [uri \"/sdk\"] [unique_id \"179361002472.179330\"] [ref \"\"], client: 192.0.2.10, server: , request: \"POST /sdk HTTP/1.1\", host: \"198.51.100.20\"",
+  "decoder": {
+    "parent": "nginx-errorlog",
+    "name": "nginx-errorlog"
+  },
+  "data": {
+    "srcip": "192.0.2.10"
+  },
+  "location": "/var/log/nginx/error.log"
+}
