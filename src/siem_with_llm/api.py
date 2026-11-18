@@ -16,7 +16,7 @@ from urllib.parse import unquote
 from .feedback import record_feedback
 from .mapping import Mapping, normalize
 from .metrics import Counters, render_prometheus
-from .models import LABELS
+from .models import DEFAULT_VERDICT_LABELS, LABELS
 from .modes import RuleModes
 from .outputs import output_record
 from .store import Store
@@ -57,7 +57,8 @@ def _parse_body(body: bytes) -> list:
 class ServiceApp:
     def __init__(self, store: Store, mappings: dict[str, Mapping], modes: RuleModes, counters: Counters,
                  api_key: str | None, max_body_bytes: int = 1_000_000, max_queue: int = 10000,
-                 now: Callable[[], datetime] = _utcnow):
+                 now: Callable[[], datetime] = _utcnow,
+                 verdict_labels: dict[str, str] = DEFAULT_VERDICT_LABELS):
         self.store = store
         self.mappings = mappings
         self.modes = modes
@@ -66,6 +67,7 @@ class ServiceApp:
         self.max_body_bytes = max_body_bytes
         self.max_queue = max_queue
         self.now = now
+        self.verdict_labels = verdict_labels
 
     def authorized(self, headers: MappingABC[str, str]) -> bool:
         headers = {k.lower(): v for k, v in headers.items()}
@@ -109,7 +111,7 @@ class ServiceApp:
             if method != "GET":
                 return _json(405, {"error": "method not allowed"})
             rec = self.store.get_judgment(parts[2], parts[3])
-            return _json(200, output_record(rec)) if rec else _json(404, {"error": "not found"})
+            return _json(200, output_record(rec, self.verdict_labels)) if rec else _json(404, {"error": "not found"})
         if parts == ["metrics"]:
             if method != "GET":
                 return _json(405, {"error": "method not allowed"})

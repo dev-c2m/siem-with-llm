@@ -15,7 +15,7 @@ REC = JudgmentRecord("generic", "e1", "31103", "tp_failed", 0.987654, "none", 72
 def test_output_record_fields():
     r = output_record(REC)
     assert set(r) == {"event_id", "source", "rule_id", "verdict", "confidence", "ai_action", "risk_score",
-                      "mode", "probs", "model", "judged_at"}
+                      "mode", "probs", "model", "judged_at", "verdict_label"}
     assert r["judged_at"] == "2026-11-18T00:00:00Z" and r["confidence"] == 0.9877 and r["probs"]["success"] is None
 
 
@@ -125,3 +125,10 @@ def test_build_wazuh_sink_needs_password_env():
     s = build_sinks([dict(spec, password_env="MY_PW", write_to_alert=False, max_wait_s=5)], env={"MY_PW": "x"})[0]
     assert s.write_to_alert is False and s.max_wait_s == 5
     s.close()
+
+
+def test_verdict_label_default_and_custom():
+    assert output_record(REC)["verdict_label"] == "True positive (attack failed)"
+    labels = {"tp_failed": "custom failed"}
+    assert output_record(REC, labels)["verdict_label"] == "custom failed"
+    assert output_record(REC, {})["verdict_label"] == "tp_failed"  # no label: the verdict itself

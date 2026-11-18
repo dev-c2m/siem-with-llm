@@ -18,6 +18,7 @@ from .engine import Judge
 from .enrich import Enricher, load_partner_cidrs
 from .mapping import Mapping, load_mapping
 from .metrics import Counters
+from .models import DEFAULT_VERDICT_LABELS
 from .modes import RuleModes
 from .outputs import OutputSink, build_sinks, output_record
 from .questions import load_pack
@@ -44,7 +45,8 @@ def with_indexer_sources(outputs: Iterable[dict], mappings: dict[str, Mapping]) 
                  for o in outputs)
 
 
-def replay_recent(store: Store, sinks: Iterable[OutputSink], now: datetime) -> int:
+def replay_recent(store: Store, sinks: Iterable[OutputSink], now: datetime,
+                  labels: MappingABC[str, str] = DEFAULT_VERDICT_LABELS) -> int:
     """Hands judgments from the last replay_window_s to sinks that keep a retry queue in memory.
 
     Their queue is lost on restart; writing again is safe because those writes are idempotent.
@@ -55,7 +57,7 @@ def replay_recent(store: Store, sinks: Iterable[OutputSink], now: datetime) -> i
         if not window:
             continue
         for rec in store.judgments_since(now - timedelta(seconds=window)):
-            sink.write(output_record(rec))
+            sink.write(output_record(rec, labels))
             n += 1
     return n
 
@@ -85,9 +87,11 @@ class Service:
         self.counters = Counters()
         self._sinks = sinks
         self.worker = Worker(self.store, judge, mappings, self.modes, sinks, self.counters,
-                             batch_size=int(svc.batch_size), max_age_s=int(svc.max_age_s))
+                             batch_size=int(svc.batch_size), max_age_s=int(svc.max_age_s),
+                             verdict_labels=cfg.verdict_labels)
         self.app = ServiceApp(self.store, mappings, self.modes, self.counters, svc.ingest_key(env),
-                              max_body_bytes=int(svc.max_body_bytes), max_queue=int(svc.max_queue))
+                              max_body_bytes=int(svc.max_body_bytes), max_queue=int(svc.max_queue),
+                              verdict_labels=cfg.verdict_labels)
         self._stop = threading.Event()
         self._http: ThreadingHTTPServer | None = None
         self._threads: list[threading.Thread] = []
@@ -104,7 +108,7 @@ class Service:
         if n:
             log.info("requeued %d events left in processing by the previous run", n)
         try:
-            n = replay_recent(self.store, self._sinks, datetime.now(timezone.utc))
+            n = replay_recent(self.store, self._sinks, datetime.now(timezone.utc), self.cfg.verdict_labels)
             if n:
                 log.info("re-sent %d recent judgments to outputs with a retry queue", n)
         except Exception:  # noqa: BLE001 - a failed replay must not stop the service

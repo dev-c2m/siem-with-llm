@@ -15,7 +15,7 @@ from .engine import Judge
 from .feedback import demote_if_missed_tp
 from .mapping import Mapping, normalize
 from .metrics import Counters
-from .models import Alert
+from .models import DEFAULT_VERDICT_LABELS, Alert
 from .modes import RuleModes
 from .outputs import OutputSink, output_record
 from .store import JudgmentRecord, QueuedEvent, Store
@@ -32,7 +32,8 @@ def _utcnow() -> datetime:
 class Worker:
     def __init__(self, store: Store, judge: Judge, mappings: dict[str, Mapping], modes: RuleModes,
                  sinks: list[OutputSink], counters: Counters, batch_size: int = 8, max_age_s: int = 600,
-                 now: Callable[[], datetime] = _utcnow):
+                 now: Callable[[], datetime] = _utcnow,
+                 verdict_labels: dict[str, str] = DEFAULT_VERDICT_LABELS):
         self.store = store
         self.judge = judge
         self.mappings = mappings
@@ -42,9 +43,10 @@ class Worker:
         self.batch_size = batch_size
         self.max_age_s = max_age_s
         self.now = now
+        self.verdict_labels = verdict_labels
 
     def _emit(self, rec: JudgmentRecord) -> None:
-        out = output_record(rec)
+        out = output_record(rec, self.verdict_labels)
         for sink in self.sinks:
             try:
                 sink.write(out)

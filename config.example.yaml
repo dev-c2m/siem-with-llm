@@ -69,3 +69,13 @@ promotion:                 # criteria for auto_close, from per-rule feedback
   max_missed_tp: 0
 
 pinned_observe: []         # rules that always stay in observe, e.g. ["generic:100200"]
+
+# Display name written next to each verdict (verdict_label). Unset verdicts keep these English defaults;
+# write your own names, e.g. in your language. The verdict value itself never changes.
+# verdict_labels:
+#   tp_success_suspect: True positive (possible success)
+#   tp_failed: True positive (attack failed)
+#   fp: False positive
+#   uncertain: Needs review
+#   blocked_partner_suspect: Partner traffic blocked (check)
+#   unjudged: Not judged

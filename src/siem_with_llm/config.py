@@ -14,6 +14,7 @@ from typing import Any
 
 import yaml
 
+from .models import DEFAULT_VERDICT_LABELS
 from .modes import PromotionConfig
 from .policy import PolicyConfig
 
@@ -68,6 +69,7 @@ class Config:
     outputs: tuple[dict, ...] = ()
     promotion: PromotionConfig = PromotionConfig()
     pinned_observe: frozenset[tuple[str, str]] = frozenset()
+    verdict_labels: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_VERDICT_LABELS))
 
 
 def check_bind_security(svc: ServiceConfig, env: Mapping[str, str] | None = None) -> None:
@@ -155,6 +157,7 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
         outputs=outputs,
         promotion=_build(PromotionConfig, _section(data, "promotion"), "promotion"),
         pinned_observe=_pinned(data),
+        verdict_labels=_verdict_labels(data),
     )
 
 
@@ -233,6 +236,20 @@ def _check_indexer(i: int, spec: dict, under_base) -> None:
         names = spec["sources"]
         if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
             raise ConfigError(f"outputs[{i}]: wazuh_indexer sources must be a list of source names")
+
+
+def _verdict_labels(data: dict) -> dict[str, str]:
+    raw = data.get("verdict_labels") or {}
+    if not isinstance(raw, dict):
+        raise ConfigError("'verdict_labels' must map verdicts to display names")
+    unknown = sorted(set(map(str, raw)) - set(DEFAULT_VERDICT_LABELS))
+    if unknown:
+        raise ConfigError(f"verdict_labels: unknown verdicts: {', '.join(unknown)} "
+                          f"(expected: {', '.join(DEFAULT_VERDICT_LABELS)})")
+    for verdict, label in raw.items():
+        if not isinstance(label, str) or not label.strip():
+            raise ConfigError(f"verdict_labels: the label for {verdict} must be a non-empty string")
+    return {**DEFAULT_VERDICT_LABELS, **{str(k): v for k, v in raw.items()}}
 
 
 def _pinned(data: dict) -> frozenset[tuple[str, str]]:
