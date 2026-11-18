@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from siem_with_llm.outputs import ai_fields
-from siem_with_llm.wazuh_indexer import WazuhIndexerSink
+from siem_with_llm.wazuh_indexer import WazuhIndexerSink, target_indices
 
 REC = {"event_id": "1793610025.112971", "source": "wazuh", "rule_id": "31103", "verdict": "tp_failed",
        "confidence": 0.98, "ai_action": "none", "risk_score": 50, "mode": "observe",
@@ -77,7 +77,7 @@ def sink(ix, clock=None, password="pw", **kw):
 
 
 def test_ai_fields_drop_identity_keys():
-    assert set(ai_fields(REC)) == {"verdict", "confidence", "ai_action", "risk_score", "mode", "probs", "model",
+    assert set(ai_fields(dict(REC, alert_time="2026-11-17T15:30:00Z"))) == {"verdict", "confidence", "ai_action", "risk_score", "mode", "probs", "model",
                                    "judged_at"}
 
 
@@ -290,3 +290,26 @@ def test_only_configured_sources_are_written(indexer):
 
 def test_replay_window_is_max_wait(indexer):
     assert sink(indexer, max_wait_s=42).replay_window_s == 42
+
+
+def test_day_indices_use_utc_and_previous_day():
+    # an alert at 00:30 +09:00 is 15:30 UTC the day before
+    assert target_indices("wazuh-alerts-4.x-*", "2026-11-17T15:30:00Z") ==         "wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16"
+    assert target_indices("wazuh-alerts-4.x-*", "2026-03-01T00:10:00Z") ==         "wazuh-alerts-4.x-2026.03.01,wazuh-alerts-4.x-2026.02.28"
+
+
+@pytest.mark.parametrize("pattern, alert_time", [
+    ("wazuh-alerts-4.x-*", None), ("wazuh-alerts-4.x-*", "not a time"), ("my-alerts", "2026-11-17T15:30:00Z"),
+])
+def test_no_alert_time_or_no_wildcard_uses_the_pattern(pattern, alert_time):
+    assert target_indices(pattern, alert_time) == pattern
+
+
+def test_update_targets_day_indices_and_ignores_missing_ones(indexer):
+    s = sink(indexer)
+    s.write(dict(REC, alert_time="2026-11-17T15:30:00Z"))
+    assert s.process_due() == 1
+    req = indexer.requests[0]
+    assert req["path"].startswith("/wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16/_update_by_query?")
+    assert "ignore_unavailable=true" in req["path"] and "allow_no_indices=true" in req["path"]
+    assert "alert_time" not in req["json"]["script"]["params"]["ai"]

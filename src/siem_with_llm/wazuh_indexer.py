@@ -22,6 +22,7 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlsplit
 
 from .outputs import ai_fields
@@ -60,6 +61,23 @@ def _error_reason(exc: urllib.error.HTTPError) -> str:
     if not isinstance(cause, dict):
         return ""
     return f"{cause.get('type', '')}: {str(cause.get('reason', ''))[:200]}"
+
+
+def target_indices(pattern: str, alert_time: str | None) -> str:
+    """The alert's daily index and the day before, from its UTC time; the whole pattern if that is unknown.
+
+    Wazuh names daily indices after the alert's timestamp, so searching every day the pattern matches
+    is wasted work on a cluster that keeps months of alerts. The day before covers clock skew at midnight.
+    """
+    if not pattern.endswith("*") or not alert_time:
+        return pattern
+    try:
+        t = datetime.fromisoformat(alert_time.replace("Z", "+00:00"))
+    except ValueError:
+        return pattern
+    day = (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    prefix = pattern[:-1]
+    return ",".join(f"{prefix}{d:%Y.%m.%d}" for d in (day, day - timedelta(days=1)))
 
 
 def indexer_ssl_context(ca_cert: str | None, verify_hostname: bool = True) -> ssl.SSLContext:
@@ -216,7 +234,10 @@ class WazuhIndexerSink:
         if self.write_to_alert:
             body = {"query": {"term": {"id": eid}},
                     "script": {"lang": "painless", "source": _UPDATE_SCRIPT, "params": {"ai": ai_fields(record)}}}
-            path = f"/{self.index_pattern}/_update_by_query?conflicts=proceed&refresh=false"
+            indices = target_indices(self.index_pattern, record.get("alert_time"))
+            # A daily index may not exist yet just after midnight: that must not be an error.
+            path = (f"/{indices}/_update_by_query?conflicts=proceed&refresh=false"
+                    "&ignore_unavailable=true&allow_no_indices=true")
             if self._request("POST", path, body).get("updated", 0) < 1:
                 raise _NotIndexedYet
         else:

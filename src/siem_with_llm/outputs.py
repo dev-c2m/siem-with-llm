@@ -25,6 +25,7 @@ def _round(v):
 
 
 def _zulu(dt: datetime) -> str:
+    """UTC ISO time with a Z; a time without an offset is taken as UTC."""
     if dt.tzinfo is not None:
         dt = dt.astimezone(timezone.utc)
     return dt.replace(tzinfo=None).isoformat() + "Z"
@@ -36,10 +37,11 @@ def output_record(rec: JudgmentRecord, labels: Mapping[str, str] = DEFAULT_VERDI
         "confidence": _round(rec.confidence), "ai_action": rec.ai_action, "risk_score": rec.risk_score,
         "mode": rec.mode, "probs": {k: _round(v) for k, v in rec.probs.items()}, "model": rec.model,
         "judged_at": _zulu(rec.judged_at), "verdict_label": labels.get(rec.verdict, rec.verdict),
+        "alert_time": _zulu(rec.alert_time) if rec.alert_time else None,
     }
 
 
-_IDENTITY_KEYS = ("event_id", "source", "rule_id")
+_IDENTITY_KEYS = ("event_id", "source", "rule_id", "alert_time")
 
 
 def ai_fields(record: dict) -> dict:
