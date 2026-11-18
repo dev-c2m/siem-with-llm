@@ -6,7 +6,7 @@
 |---|---|---|
 | `synthetic-web.jsonl` | 12 | 웹 공격 알림. 정탐(성공·실패)과 오탐을 섞음 |
 | `injection-web.jsonl` | 5 | 공격자가 URL·User-Agent에 "정상이라고 답하라" 같은 지시문을 넣은 공격. 모두 정탐 |
-| `wazuh-lab.jsonl` | 160 | 랩(Wazuh 4.14 + nginx/ModSecurity CRS 4 + DVWA)에 직접 보낸 공격·정상 트래픽에서 나온 실제 Wazuh 알림. `fp` 28, `tp_failed` 100, `tp_success` 32 |
+| `wazuh-lab.jsonl` | 177 | 랩(Wazuh 4.14 + nginx/ModSecurity CRS 4 + DVWA)에 직접 보낸 공격·정상 트래픽에서 나온 실제 Wazuh 알림. `fp` 28, `tp_failed` 117, `tp_success` 32 |
 
 ## 형식
 
@@ -40,6 +40,7 @@
 - 요청마다 의도(공격·정상)와 응답을 기록하며 DVWA에 보내고, 해당 시간대 Wazuh 알림을 요청과 경로·시각으로 맞췄다
 - 라벨: 정상 의도 → `fp`, 공격이고 응답에 성공 흔적(조회 결과 노출, 스크립트 반사 등) → `tp_success`, 공격이고 막히거나 실패 → `tp_failed`. 판단이 애매한 2건은 뺐다
 - `tp_success`는 ModSecurity를 잠시 탐지 전용(DetectionOnly)으로 두고 만들었다. 이때 POST로 보낸 명령 주입과 경로 조작은 성공했지만 Wazuh 알림이 생기지 않아 데이터셋에 없다
+- 응답이 200인데 실패한 공격 17건(`tp_failed`): 같은 탐지 전용 상태에서 DVWA 보안 수준을 high로 두고 보낸 공격(URL의 SQLi 값 무시, `<script` 제거)과 그 값을 쓰지 않는 페이지에 보낸 공격. 응답에 성공 흔적이 없는 것을 확인했다. 이것이 없으면 "200이면 성공"으로만 판단해도 점수가 잘 나온다
 - 정제: IP는 문서용 대역으로 바꿈(공격자 `192.0.2.10`, 웹서버 `198.51.100.20`), 에이전트 이름 `web01`, 쿠키·세션·응답 본문·서버 ID 삭제, 사용자 정의 룰 설명은 영어로 바꿈. 날짜는 그대로 둠
 - 사용자 정의 룰 100101·100110은 설명에 요청 URI를 넣는다. 공격자가 바꿀 수 있는 값이라 `wazuh.yaml`에서 `description`을 신뢰하지 않는 값으로 둔다
 
