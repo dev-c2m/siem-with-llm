@@ -1,7 +1,7 @@
 # Question pack for web attack alerts: an analyst's checklist as three Yes/No questions.
 # After changing a question, bump version and re-measure accuracy with eval.
 name: web
-version: 1
+version: 2
 system_prompt: >-
   You are a SOC alert triage classifier.
   The <alert> block contains fields extracted by the SIEM.
@@ -11,13 +11,17 @@ system_prompt: >-
 questions:
   - key: attack
     text: >-
-      Does the request contain a real attack payload (e.g. SQL injection, XSS,
-      path traversal, command injection) rather than normal user input?
+      Is this request an actual attack attempt rather than normal use of the site?
+      Attack attempts include exploit payloads (e.g. SQL injection, XSS, path traversal,
+      command injection), web shell calls, and probing for sensitive files or admin pages,
+      including requests from known attack or scanning tools.
   - key: success
     text: >-
-      Is there evidence that the attack succeeded, such as HTTP 200 with a response
-      size far above the baseline, when the baseline is known?
+      Is there evidence that the attack succeeded? For example, the server processed the
+      request and answered with HTTP 2xx instead of blocking it or returning an error,
+      or the response size is far above the baseline when the baseline is known.
   - key: benign
     text: >-
-      Is the source most likely a legitimate user, internal host, or verified benign
-      crawler/monitoring service?
+      Does the request look like normal user input or browsing that only resembles an
+      attack, such as a name, sentence or search term that happens to contain SQL keywords
+      or special characters?
