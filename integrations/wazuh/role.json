@@ -7,7 +7,9 @@
       ],
       "allowed_actions": [
         "read",
-        "indices:data/write/update/byquery"
+        "indices:data/write/update/byquery",
+        "indices:data/write/bulk[s]",
+        "indices:data/write/index"
       ]
     },
     {

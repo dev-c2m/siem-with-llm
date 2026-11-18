@@ -28,3 +28,10 @@ def test_role_is_minimal():
     assert role["cluster_permissions"] == []
     actions = [a for p in role["index_permissions"] for a in p["allowed_actions"]]
     assert actions and not any("*" in a or a in ("all", "indices_all", "write", "delete") for a in actions)
+
+
+def test_role_allows_update_by_query_writes():
+    # Measured on Wazuh 4.14: _update_by_query rewrites documents through these shard-level actions.
+    alerts = next(p for p in load("role.json")["index_permissions"] if p["index_patterns"] == ["wazuh-alerts-4.x-*"])
+    assert {"read", "indices:data/write/update/byquery", "indices:data/write/bulk[s]",
+            "indices:data/write/index"} == set(alerts["allowed_actions"])
