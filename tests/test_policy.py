@@ -111,3 +111,31 @@ def test_unusable_failed_answer_is_uncertain():
     probes = PF(0.99, 0.02, 0.0, 0.95)
     probes["failed"] = ProbeResult(p_yes=None, coverage=0.0, latency_ms=1.0, error="timeout")
     assert decide(probes, A(), E, CFG, "observe", R()).verdict == "uncertain"
+
+
+def _timed_out():
+    return ProbeResult(p_yes=None, coverage=0.0, latency_ms=1.0, error="timeout")
+
+
+@pytest.mark.parametrize("failed", [0.95, 0.10, None, "timeout"])
+def test_blocked_outcome_does_not_depend_on_the_failed_answer(failed):
+    # The engine skips "failed" for blocked alerts, so asked, skipped and broken answers must agree.
+    probes = P(0.99, 0.02, 0.0)
+    if failed == "timeout":
+        probes["failed"] = _timed_out()
+    elif failed is not None:
+        probes["failed"] = ProbeResult(p_yes=failed, coverage=1.0, latency_ms=1.0)
+    d = decide(probes, A("deny"), E, CFG, "observe", R())
+    assert (d.verdict, d.confidence, d.risk_score) == ("tp_failed", pytest.approx(0.98), round(100 * 0.99 * 0.51))
+
+
+def test_skipped_questions_for_blocked_alerts():
+    from siem_with_llm.policy import skipped_questions
+    assert skipped_questions(A("DENY"), CFG) == {"failed"}
+    assert skipped_questions(A("allowed"), CFG) == set() and skipped_questions(A(), CFG) == set()
+
+
+@pytest.mark.parametrize("field", ["t_attack", "t_failed", "min_confidence", "review_sample_rate"])
+def test_thresholds_must_be_probabilities(field):
+    with pytest.raises(ValueError, match=field):
+        PolicyConfig(**{field: 1.5})

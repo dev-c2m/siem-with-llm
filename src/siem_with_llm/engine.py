@@ -1,4 +1,4 @@
-"""Judge: enrich -> prompt -> ask the questions in parallel -> policy."""
+"""Judge: enrich -> prompt -> ask the questions (alerts in parallel) -> policy."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from .backends.base import LLMBackend
 from .enrich import Enricher
 from .models import Alert, Judgment, ProbeResult
-from .policy import PolicyConfig, decide
+from .policy import PolicyConfig, decide, skipped_questions
 from .prompt import build_messages, render_alert
-from .questions import QuestionPack
+from .questions import Question, QuestionPack
 
 
 class Judge:
@@ -35,16 +35,26 @@ class Judge:
             r = ProbeResult(p_yes=None, coverage=0.0, latency_ms=0.0, error=f"{type(e).__name__}: {e}")
         return r, start, time.perf_counter()
 
+    def _ask_in_a_row(self, alert_text: str, questions: Sequence[Question]) -> dict[str, tuple]:
+        return {q.key: self._probe(build_messages(self.pack, alert_text, q)) for q in questions}
+
     def judge(self, alerts: Sequence[Alert],
               mode_for: Callable[[Alert], str] = lambda a: "observe") -> list[Judgment]:
         enriched = [(a, self.enricher.enrich(a)) for a in alerts]
+        plans = []
+        for a, enr in enriched:
+            skip = skipped_questions(a, self.policy)
+            plans.append((render_alert(a, enr), [q for q in self.pack.questions if q.key not in skip]))
         with ThreadPoolExecutor(max_workers=self.concurrency) as ex:
-            futures = [
-                {q.key: ex.submit(self._probe, build_messages(self.pack, render_alert(a, enr), q))
-                 for q in self.pack.questions}
-                for a, enr in enriched
-            ]
-            done = [{k: f.result() for k, f in fs.items()} for fs in futures]
+            if len(plans) >= self.concurrency:
+                # One worker per alert, its questions back to back: the server can reuse that alert's prompt
+                # (measured +10% on the lab set). Alerts still run in parallel.
+                futures = [ex.submit(self._ask_in_a_row, text, qs) for text, qs in plans]
+                done = [f.result() for f in futures]
+            else:  # fewer alerts than workers: spread the questions so latency stays low
+                per_q = [{q.key: ex.submit(self._probe, build_messages(self.pack, text, q)) for q in qs}
+                         for text, qs in plans]
+                done = [{k: f.result() for k, f in fs.items()} for fs in per_q]
 
         out: list[Judgment] = []
         for (alert, enr), results in zip(enriched, done):

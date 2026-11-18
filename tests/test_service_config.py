@@ -105,3 +105,11 @@ def test_verdict_labels(tmp_path):
         p.write_text(base + f"verdict_labels: {bad}\n", encoding="utf-8")
         with pytest.raises(ConfigError, match=match):
             load_config(p, env={})
+
+
+def test_policy_threshold_out_of_range(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+                 "policy: {t_failed: 1.5}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="t_failed"):
+        load_config(p, env={})
