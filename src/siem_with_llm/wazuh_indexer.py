@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 _UPDATE_SCRIPT = "ctx._source.ai = params.ai"
 _INDEXER_WIDE_HTTP = frozenset({401, 403, 429})
 _STILL_FAILING_LOG_S = 300.0
+_DAY_INDEX_FALLBACK_S = 60.0
 
 
 @dataclass
@@ -69,7 +70,7 @@ def target_indices(pattern: str, alert_time: str | None) -> str:
     Wazuh names daily indices after the alert's timestamp, so searching every day the pattern matches
     is wasted work on a cluster that keeps months of alerts. The day before covers clock skew at midnight.
     """
-    if not pattern.endswith("*") or not alert_time:
+    if not pattern.endswith("*") or "," in pattern or not alert_time:
         return pattern
     try:
         t = datetime.fromisoformat(alert_time.replace("Z", "+00:00"))
@@ -121,6 +122,8 @@ class WazuhIndexerSink:
         self._paused_until = 0.0
         self._down_reason: str | None = None
         self._down_logged_at = 0.0
+        self._narrow = True  # off once an alert turns up outside its day index
+        self._fallback_after_s = min(_DAY_INDEX_FALLBACK_S, max_wait_s / 2)
         self._thread: threading.Thread | None = None
         if start_thread:
             self._thread = threading.Thread(target=self._run, args=(poll_s,), name=self.name, daemon=True)
@@ -158,7 +161,7 @@ class WazuhIndexerSink:
         try:
             while untried:
                 e = untried.popleft()
-                kind, reason = self._attempt(e.record)
+                kind, reason = self._attempt(e.record, now - e.first_seen)
                 if kind == "ok":
                     done += 1
                     self._indexer_up()
@@ -182,10 +185,10 @@ class WazuhIndexerSink:
             done += self._requeue(tried + list(untried), self._clock())
         return done
 
-    def _attempt(self, record: dict) -> tuple[str, str]:
+    def _attempt(self, record: dict, age_s: float) -> tuple[str, str]:
         """("ok" | "wait" | "event" | "indexer", reason); "indexer" means no alert can be written now."""
         try:
-            self._send(record)
+            self._send(record, age_s)
             return "ok", ""
         except _NotIndexedYet:
             return "wait", ""
@@ -229,22 +232,34 @@ class WazuhIndexerSink:
             log.info("%s: indexer reachable again", self.name)
         self._failures, self._paused_until, self._down_reason = 0, 0.0, None
 
-    def _send(self, record: dict) -> None:
+    def _send(self, record: dict, age_s: float = 0.0) -> None:
         eid = str(record["event_id"])
         if self.write_to_alert:
             body = {"query": {"term": {"id": eid}},
                     "script": {"lang": "painless", "source": _UPDATE_SCRIPT, "params": {"ai": ai_fields(record)}}}
-            indices = target_indices(self.index_pattern, record.get("alert_time"))
-            # A daily index may not exist yet just after midnight: that must not be an error.
-            path = (f"/{indices}/_update_by_query?conflicts=proceed&refresh=false"
-                    "&ignore_unavailable=true&allow_no_indices=true")
-            if self._request("POST", path, body).get("updated", 0) < 1:
+            day = target_indices(self.index_pattern, record.get("alert_time")) if self._narrow else self.index_pattern
+            if self._update_by_query(day, body):
+                return
+            # Index names may not end in the day (another pattern, monthly rotation): after a while, look
+            # everywhere, and if the alert is there, stop guessing.
+            if day == self.index_pattern or age_s < self._fallback_after_s:
                 raise _NotIndexedYet
+            if not self._update_by_query(self.index_pattern, body):
+                raise _NotIndexedYet
+            self._narrow = False
+            log.warning("%s: event %s was not in its day index (%s); searching all of %s from now on",
+                        self.name, eid, day, self.index_pattern)
         else:
             body = {"event_id": eid, "source": record.get("source"), "rule_id": record.get("rule_id"),
                     "ai": ai_fields(record)}
             doc_id = quote(f"{record.get('source')}:{eid}", safe="")
             self._request("PUT", f"/{self.judgment_index}/_doc/{doc_id}", body)
+
+    def _update_by_query(self, indices: str, body: dict) -> bool:
+        # A daily index may not exist yet just after midnight: that must not be an error.
+        path = (f"/{indices}/_update_by_query?conflicts=proceed&refresh=false"
+                "&ignore_unavailable=true&allow_no_indices=true")
+        return self._request("POST", path, body).get("updated", 0) >= 1
 
     def _request(self, method: str, path: str, body: dict) -> dict:
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode("utf-8"), method=method,
