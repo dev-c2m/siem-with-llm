@@ -224,10 +224,10 @@ def test_bad_record_does_not_lose_the_others(indexer, clock):
     s.write(REC)
     real = s._send
 
-    def send(record):
+    def send(record, age_s=0.0):
         if record["event_id"] == "bad":
             raise TypeError("unexpected value")
-        real(record)
+        real(record, age_s)
 
     s._send = send
     assert s.process_due() == 1 and s.pending == 1
@@ -300,6 +300,7 @@ def test_day_indices_use_utc_and_previous_day():
 
 @pytest.mark.parametrize("pattern, alert_time", [
     ("wazuh-alerts-4.x-*", None), ("wazuh-alerts-4.x-*", "not a time"), ("my-alerts", "2026-11-17T15:30:00Z"),
+    ("a-*,b-*", "2026-11-17T15:30:00Z"),
 ])
 def test_no_alert_time_or_no_wildcard_uses_the_pattern(pattern, alert_time):
     assert target_indices(pattern, alert_time) == pattern
@@ -313,3 +314,32 @@ def test_update_targets_day_indices_and_ignores_missing_ones(indexer):
     assert req["path"].startswith("/wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16/_update_by_query?")
     assert "ignore_unavailable=true" in req["path"] and "allow_no_indices=true" in req["path"]
     assert "alert_time" not in req["json"]["script"]["params"]["ai"]
+
+
+def test_indices_not_named_by_day_fall_back_to_the_pattern(indexer, clock, caplog):
+    # "wazuh-alerts-*" or a monthly index name: the guessed day indices never hold the alert
+    caplog.set_level(logging.WARNING)
+    indexer.updated = [0, 0, 1, 1]
+    s = sink(indexer, clock=clock, index_pattern="wazuh-alerts-*")
+    s.write(dict(REC, alert_time="2026-11-17T15:30:00Z"))
+    assert s.process_due() == 0
+    clock.advance(61)
+    assert s.process_due() == 1
+    paths = [r["path"].split("/_update_by_query")[0] for r in indexer.requests]
+    assert paths == ["/wazuh-alerts-2026.11.17,wazuh-alerts-2026.11.16"] * 2 + ["/wazuh-alerts-*"]
+    assert "day index" in caplog.text
+    s.write(dict(REC, event_id="2", alert_time="2026-11-17T15:30:00Z"))
+    assert s.process_due() == 1
+    assert indexer.requests[-1]["path"].startswith("/wazuh-alerts-*/_update_by_query?")
+
+
+def test_late_alert_in_its_day_index_keeps_narrowing(indexer, clock):
+    indexer.updated = [0, 1, 1]
+    s = sink(indexer, clock=clock)
+    s.write(dict(REC, alert_time="2026-11-17T15:30:00Z"))
+    s.process_due()
+    clock.advance(61)
+    assert s.process_due() == 1 and len(indexer.requests) == 2
+    s.write(dict(REC, event_id="2", alert_time="2026-11-17T15:30:00Z"))
+    s.process_due()
+    assert indexer.requests[-1]["path"].startswith("/wazuh-alerts-4.x-2026.11.17,")
