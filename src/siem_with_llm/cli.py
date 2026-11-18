@@ -54,8 +54,8 @@ def _read_jsonl(path: Path) -> list[tuple[int, dict]]:
     return out
 
 
-def _build_judge(cfg: Config, seed: int | None) -> tuple[Judge, object]:
-    mapping = load_mapping(cfg.mapping)
+def _build_judge(cfg: Config, seed: int | None, mapping_path: str | None = None) -> tuple[Judge, object]:
+    mapping = load_mapping(Path(mapping_path) if mapping_path else cfg.mapping)
     return build_judge(cfg, seed), mapping
 
 
@@ -120,7 +120,7 @@ def _print_report(r: EvalReport, dataset: Path, model: str, elapsed_s: float, co
 
 def cmd_eval(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config))
-    judge, mapping = _build_judge(cfg, args.seed)
+    judge, mapping = _build_judge(cfg, args.seed, args.mapping)
     path = Path(args.dataset)
     rows = _read_jsonl(path)
     labels: dict[str, str] = {}
@@ -256,6 +256,7 @@ def _parser() -> argparse.ArgumentParser:
     e = sub.add_parser("eval", help="measure accuracy and speed on a labeled dataset")
     e.add_argument("--config", required=True)
     e.add_argument("--dataset", required=True)
+    e.add_argument("--mapping", help="mapping file for the dataset (default: the config's mapping)")
     e.add_argument("--report", help="write the results as JSON to this path")
     e.add_argument("--seed", type=int, default=0)
     e.add_argument("--verbose", action="store_true", help="also print each verdict and question probability")

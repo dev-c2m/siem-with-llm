@@ -49,8 +49,13 @@ class Service:
         self.cfg = cfg
         mappings = {name: load_mapping(path) for name, path in cfg.sources.items()}
         judge = build_judge(cfg, env=env)
-        sinks = build_sinks(cfg.outputs)
-        self.store = open_store(svc)
+        sinks = build_sinks(cfg.outputs, env)
+        try:
+            self.store = open_store(svc)
+        except Exception:
+            for s in sinks:
+                s.close()
+            raise
         self.modes = RuleModes(self.store, cfg.promotion, cfg.pinned_observe)
         self.counters = Counters()
         self._sinks = sinks

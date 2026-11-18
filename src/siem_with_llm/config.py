@@ -190,17 +190,39 @@ def _outputs(data: dict, under_base) -> tuple[dict, ...]:
         raise ConfigError("'outputs' must be a list")
     out = []
     for i, spec in enumerate(raw):
-        if not isinstance(spec, dict) or spec.get("type") not in ("jsonl", "syslog"):
-            raise ConfigError(f"outputs[{i}]: type must be jsonl or syslog")
+        if not isinstance(spec, dict) or spec.get("type") not in ("jsonl", "syslog", "wazuh_indexer"):
+            raise ConfigError(f"outputs[{i}]: type must be jsonl, syslog or wazuh_indexer")
         spec = dict(spec)
         if spec["type"] == "jsonl":
             if not spec.get("path"):
                 raise ConfigError(f"outputs[{i}]: jsonl needs a path")
             spec["path"] = str(under_base(spec["path"]))
-        elif not spec.get("host"):
-            raise ConfigError(f"outputs[{i}]: syslog needs a host")
+        elif spec["type"] == "syslog":
+            if not spec.get("host"):
+                raise ConfigError(f"outputs[{i}]: syslog needs a host")
+        else:
+            _check_indexer(i, spec, under_base)
         out.append(spec)
     return tuple(out)
+
+
+_INDEXER_KEYS = frozenset({"type", "url", "username", "password_env", "ca_cert", "verify_hostname",
+                           "index_pattern", "write_to_alert", "judgment_index", "max_wait_s"})
+
+
+def _check_indexer(i: int, spec: dict, under_base) -> None:
+    if "password" in spec:
+        raise ConfigError(f"outputs[{i}]: do not put the password in the config file; "
+                          "name an environment variable with password_env")
+    unknown = set(spec) - _INDEXER_KEYS
+    if unknown:
+        raise ConfigError(f"outputs[{i}]: unknown keys for wazuh_indexer: {', '.join(sorted(unknown))}")
+    if not str(spec.get("url") or "").startswith(("http://", "https://")):
+        raise ConfigError(f"outputs[{i}]: wazuh_indexer url must start with http:// or https://")
+    if not spec.get("username"):
+        raise ConfigError(f"outputs[{i}]: wazuh_indexer needs a username")
+    if spec.get("ca_cert"):
+        spec["ca_cert"] = str(under_base(spec["ca_cert"]))
 
 
 def _pinned(data: dict) -> frozenset[tuple[str, str]]:

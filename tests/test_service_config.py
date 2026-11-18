@@ -43,3 +43,24 @@ def test_remote_bind_requires_key(tmp_path):
         check_bind_security(svc, env={})
     check_bind_security(svc, env={"SIEM_WITH_LLM_INGEST_KEY": "k" * 24})
     check_bind_security(load_config(ROOT / "config.example.yaml", env={}).service, env={})
+
+
+def _cfg(tmp_path, outputs):
+    p = tmp_path / "c.yaml"
+    p.write_text("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+                 f"outputs: {outputs}\n", encoding="utf-8")
+    return load_config(p, env={})
+
+
+def test_wazuh_indexer_output_validation(tmp_path):
+    cfg = _cfg(tmp_path, "[{type: wazuh_indexer, url: 'https://127.0.0.1:9201', username: svc, ca_cert: ca.pem}]")
+    assert cfg.outputs[0]["ca_cert"] == str(tmp_path / "ca.pem")
+    with pytest.raises(ConfigError, match="username"):
+        _cfg(tmp_path, "[{type: wazuh_indexer, url: 'https://127.0.0.1:9201'}]")
+    with pytest.raises(ConfigError, match="https"):
+        _cfg(tmp_path, "[{type: wazuh_indexer, url: 'ftp://x', username: svc}]")
+
+
+def test_wazuh_indexer_rejects_password_in_file(tmp_path):
+    with pytest.raises(ConfigError, match="password_env"):
+        _cfg(tmp_path, "[{type: wazuh_indexer, url: 'https://127.0.0.1:9201', username: svc, password: x}]")

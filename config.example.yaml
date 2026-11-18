@@ -26,6 +26,8 @@ policy:
   auto_close_min_confidence: 0.95  # minimum confidence to auto-close in auto_close mode (fp only)
   review_sample_rate: 0.02         # share of auto-close candidates sent back to a human
   blocked_actions: [blocked, deny, drop]
+  # Wazuh has no device action field: a request ModSecurity blocked shows up as status 403.
+  # If ModSecurity runs in blocking mode, add "403" here so those alerts count as blocked.
 
 # ---- Service (siem-with-llm serve) ----
 service:
@@ -40,6 +42,7 @@ service:
 
 sources:                   # ingest path /v1/events/<name> and the mapping for its events
   generic: mappings/generic.yaml
+  # wazuh: mappings/wazuh.yaml   # alerts sent by integrations/wazuh/
 
 outputs:                   # where judgments are sent
   - type: jsonl
@@ -48,6 +51,15 @@ outputs:                   # where judgments are sent
   #   host: 127.0.0.1
   #   port: 514
   #   protocol: udp        # udp or tcp
+  # - type: wazuh_indexer  # adds the judgment to the Wazuh alert as an "ai" field
+  #   url: https://127.0.0.1:9200
+  #   username: siem-with-llm
+  #   password_env: SIEM_WITH_LLM_INDEXER_PASSWORD   # the password goes in this environment variable
+  #   ca_cert: root-ca.pem   # the indexer's CA certificate
+  #   verify_hostname: true  # false only if the certificate does not name this host (chain is still checked)
+  #   write_to_alert: true   # false writes to judgment_index instead of the alert
+  #   judgment_index: siem-with-llm-judgments
+  #   max_wait_s: 300        # how long to wait for the alert to be indexed
 
 promotion:                 # criteria for auto_close, from per-rule feedback
   min_samples: 500

@@ -65,3 +65,18 @@ def test_relative_paths_resolve_from_config_dir():
     cfg = load_config(ROOT / "config.example.yaml", env={})
     assert cfg.question_pack == ROOT / "question_packs" / "web.yaml" and cfg.question_pack.exists()
     assert cfg.llm.api_key_env == "SIEM_WITH_LLM_API_KEY"
+
+
+def test_eval_mapping_override(tmp_path, llm_stub, capsys):
+    labels = {"accesslog.json": "fp", "modsec-audit.json": "tp_failed", "nginx-error.json": "fp"}
+    ds = tmp_path / "w.jsonl"
+    fixtures = ROOT / "tests" / "fixtures" / "wazuh"
+    rows = []
+    for i, (name, label) in enumerate(labels.items()):
+        raw = json.loads((fixtures / name).read_text(encoding="utf-8"))
+        rows.append(json.dumps(dict(raw, id=f"w{i}", label=label)))
+    ds.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    assert main(["eval", "--config", str(write_cfg(tmp_path, llm_stub.url)), "--dataset", str(ds),
+                 "--mapping", str(ROOT / "mappings" / "wazuh.yaml")]) == 0
+    assert "alerts: 3" in capsys.readouterr().out
+    assert "rule=100101" in "".join(r["messages"][1]["content"] for r in llm_stub.requests)
