@@ -25,6 +25,9 @@
             "success": {
               "type": "float"
             },
+            "failed": {
+              "type": "float"
+            },
             "benign": {
               "type": "float"
             }
