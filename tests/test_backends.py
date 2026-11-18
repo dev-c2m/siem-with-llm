@@ -101,3 +101,9 @@ def test_discover_slots_is_none_when_unknown(llm_stub, props):
 
 def test_discover_slots_without_a_server():
     assert OpenAICompatBackend("http://127.0.0.1:9", timeout_s=1).discover_slots() is None
+
+
+def test_discovery_on_a_server_that_is_not_http(not_http_url):
+    backend = OpenAICompatBackend(not_http_url, timeout_s=2)
+    assert backend.discover_slots() is None
+    assert backend.discover_model_name() == backend.model_name

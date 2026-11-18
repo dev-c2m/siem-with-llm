@@ -101,33 +101,10 @@ def test_launcher_runs_the_py_file():
     assert text.startswith("#!/bin/sh") and "framework/python/bin/python3" in text and '"$@"' in text
 
 
-@pytest.fixture
-def garbage_server():
-    """Answers every request with a line that is not HTTP (a proxy or another service on the port)."""
-    import socket
 
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen()
-
-    def serve():
-        while True:
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                return
-            with conn:
-                conn.recv(65536)
-                conn.sendall(b"HELLO NOT HTTP\r\n\r\n")
-
-    threading.Thread(target=serve, daemon=True).start()
-    yield f"http://127.0.0.1:{srv.getsockname()[1]}/v1/events/wazuh"
-    srv.close()
-
-
-def test_protocol_error_exits_without_traceback(tmp_path, capsys, mod, garbage_server):
+def test_protocol_error_exits_without_traceback(tmp_path, capsys, mod, not_http_url):
     p = tmp_path / "alert.json"
     p.write_text('{"id": "secret-alert-content"}', encoding="utf-8")
-    assert mod.main(["x", str(p), "k", garbage_server]) == 1
+    assert mod.main(["x", str(p), "k", not_http_url + "/v1/events/wazuh"]) == 1
     err = capsys.readouterr().err
     assert "post failed" in err and "secret-alert-content" not in err

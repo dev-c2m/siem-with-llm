@@ -5,6 +5,7 @@ No text is generated: only the candidates for the first token (max_tokens=1, tem
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import time
@@ -43,7 +44,8 @@ class OpenAICompatBackend:
             name = str(data["data"][0]["id"]).replace("\\", "/").rsplit("/", 1)[-1]
             if name:
                 self.model_name = name
-        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError, KeyError, IndexError,
+                TypeError):
             pass
         return self.model_name
 
@@ -54,7 +56,7 @@ class OpenAICompatBackend:
         try:
             with _OPENER.open(urllib.request.Request(url, headers=headers), timeout=self._timeout_s) as resp:
                 slots = json.loads(resp.read()).get("total_slots")
-        except (urllib.error.URLError, OSError, ValueError, AttributeError):
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError, AttributeError):
             return None
         return slots if isinstance(slots, int) and not isinstance(slots, bool) and slots >= 1 else None
 
