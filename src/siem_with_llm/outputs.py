@@ -37,6 +37,14 @@ def output_record(rec: JudgmentRecord) -> dict:
     }
 
 
+_IDENTITY_KEYS = ("event_id", "source", "rule_id")
+
+
+def ai_fields(record: dict) -> dict:
+    """The judgment part of an output record, without the keys that identify the alert."""
+    return {k: v for k, v in record.items() if k not in _IDENTITY_KEYS}
+
+
 class OutputSink(Protocol):
     name: str
 
