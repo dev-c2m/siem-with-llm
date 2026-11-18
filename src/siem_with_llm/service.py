@@ -87,7 +87,7 @@ class Service:
         self.counters = Counters()
         self._sinks = sinks
         self.worker = Worker(self.store, judge, mappings, self.modes, sinks, self.counters,
-                             batch_size=int(svc.batch_size), max_age_s=int(svc.max_age_s),
+                             max_age_s=int(svc.max_age_s),
                              verdict_labels=cfg.verdict_labels)
         self.app = ServiceApp(self.store, mappings, self.modes, self.counters, svc.ingest_key(env),
                               max_body_bytes=int(svc.max_body_bytes), max_queue=int(svc.max_queue),

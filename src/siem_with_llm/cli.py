@@ -24,7 +24,7 @@ from .config import Config, ConfigError, load_config
 from .engine import Judge
 from .evaluate import EvalReport, evaluate
 from .feedback import import_feedback_csv
-from .mapping import MappingError, load_mapping, normalize
+from .mapping import Mapping, MappingError, load_mapping, normalize
 from .models import LABELS, MODES, Alert, Judgment
 from .modes import RuleModes
 from .questions import PackError
@@ -55,8 +55,22 @@ def _read_jsonl(path: Path) -> list[tuple[int, dict]]:
     return out
 
 
-def _build_judge(cfg: Config, seed: int | None, mapping_path: str | None = None) -> tuple[Judge, object]:
-    mapping = load_mapping(Path(mapping_path) if mapping_path else cfg.mapping)
+def _mapping_path(cfg: Config, source: str | None, mapping_path: str | None) -> Path:
+    if mapping_path:
+        return Path(mapping_path)
+    if source is not None:
+        if source not in cfg.sources:
+            raise InputError(f"unknown source {source!r} (sources: {', '.join(sorted(cfg.sources))})")
+        return cfg.sources[source]
+    if len(cfg.sources) == 1:
+        return next(iter(cfg.sources.values()))
+    raise InputError(f"the config has several sources ({', '.join(sorted(cfg.sources))}): "
+                     "pick one with --source or give a mapping file with --mapping")
+
+
+def _build_judge(cfg: Config, seed: int | None, source: str | None = None,
+                 mapping_path: str | None = None) -> tuple[Judge, Mapping]:
+    mapping = load_mapping(_mapping_path(cfg, source, mapping_path))
     return build_judge(cfg, seed), mapping
 
 
@@ -86,7 +100,7 @@ def _judgment_record(j: Judgment) -> dict:
 
 def cmd_judge(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config))
-    judge, mapping = _build_judge(cfg, args.seed)
+    judge, mapping = _build_judge(cfg, args.seed, args.source)
     alerts = _normalize_rows(Path(args.input), _read_jsonl(Path(args.input)), mapping)
     for j in judge.judge(alerts, mode_for=lambda a: args.mode):
         print(json.dumps(_judgment_record(j), ensure_ascii=False), flush=True)
@@ -121,7 +135,7 @@ def _print_report(r: EvalReport, dataset: Path, model: str, elapsed_s: float, co
 
 def cmd_eval(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config))
-    judge, mapping = _build_judge(cfg, args.seed, args.mapping)
+    judge, mapping = _build_judge(cfg, args.seed, args.source, args.mapping)
     path = Path(args.dataset)
     rows = _read_jsonl(path)
     labels: dict[str, str] = {}
@@ -250,6 +264,7 @@ def _parser() -> argparse.ArgumentParser:
     j = sub.add_parser("judge", help="judge events from a JSONL file, print one JSON line per event")
     j.add_argument("--config", required=True)
     j.add_argument("--input", required=True)
+    j.add_argument("--source", help="source whose mapping reads the events (default: the only source)")
     j.add_argument("--mode", choices=MODES, default="observe")
     j.add_argument("--seed", type=int, default=0)
     j.set_defaults(func=cmd_judge)
@@ -257,7 +272,8 @@ def _parser() -> argparse.ArgumentParser:
     e = sub.add_parser("eval", help="measure accuracy and speed on a labeled dataset")
     e.add_argument("--config", required=True)
     e.add_argument("--dataset", required=True)
-    e.add_argument("--mapping", help="mapping file for the dataset (default: the config's mapping)")
+    e.add_argument("--source", help="source whose mapping reads the dataset (default: the only source)")
+    e.add_argument("--mapping", help="mapping file for the dataset, instead of a source's")
     e.add_argument("--report", help="write the results as JSON to this path")
     e.add_argument("--seed", type=int, default=0)
     e.add_argument("--verbose", action="store_true", help="also print each verdict and question probability")

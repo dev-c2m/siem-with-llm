@@ -46,7 +46,6 @@ class ServiceConfig:
     host: str = "127.0.0.1"
     port: int = 8787
     api_key_env: str = "SIEM_WITH_LLM_INGEST_KEY"
-    batch_size: int = 8
     max_age_s: int = 600
     max_queue: int = 10000
     max_body_bytes: int = 1_000_000
@@ -60,12 +59,11 @@ class ServiceConfig:
 class Config:
     llm: LLMConfig
     question_pack: Path
-    mapping: Path
     block_exempt_cidrs_file: Path | None
     policy: PolicyConfig
     src_window_s: int = 300
     service: ServiceConfig | None = None  # always set by load_config
-    sources: dict[str, Path] = field(default_factory=dict)
+    sources: dict[str, Path] = field(default_factory=dict)  # source name -> mapping file
     outputs: tuple[dict, ...] = ()
     promotion: PromotionConfig = PromotionConfig()
     pinned_observe: frozenset[tuple[str, str]] = frozenset()
@@ -137,9 +135,10 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     if int(llm.concurrency) < 1:
         raise ConfigError("llm.concurrency must be at least 1")
 
-    mapping = rel("mapping")
+    if "mapping" in data:
+        raise ConfigError("'mapping' was replaced by 'sources': write sources: {generic: <mapping file>}")
     enrich = _section(data, "enrich")
-    sources = _sources(data, mapping, under_base)
+    sources = _sources(data, under_base)
     outputs = _outputs(data, under_base)
     for i, spec in enumerate(outputs):
         unknown = sorted(set(spec.get("sources") or ()) - set(sources))
@@ -148,7 +147,6 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     return Config(
         llm=llm,
         question_pack=rel("question_pack"),  # type: ignore[arg-type]
-        mapping=mapping,  # type: ignore[arg-type]
         block_exempt_cidrs_file=rel("block_exempt_cidrs_file", required=False),
         policy=_build(PolicyConfig, _section(data, "policy"), "policy"),
         src_window_s=int(enrich.get("src_window_s", 300)),
@@ -156,7 +154,7 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
         sources=sources,  # type: ignore[arg-type]
         outputs=outputs,
         promotion=_build(PromotionConfig, _section(data, "promotion"), "promotion"),
-        pinned_observe=_pinned(data),
+        pinned_observe=_pinned(data, sources),
         verdict_labels=_verdict_labels(data),
     )
 
@@ -167,20 +165,18 @@ def _service(values: dict, under_base) -> ServiceConfig:
     svc: ServiceConfig = _build(ServiceConfig, values, "service")
     try:
         port = int(svc.port)
-        numbers = [int(svc.batch_size), int(svc.max_age_s), int(svc.max_queue), int(svc.max_body_bytes)]
+        numbers = [int(svc.max_age_s), int(svc.max_queue), int(svc.max_body_bytes)]
     except (TypeError, ValueError) as e:
         raise ConfigError(f"invalid number in 'service': {e}") from e
     if not 0 <= port < 65536:  # 0 lets the OS pick a free port
         raise ConfigError(f"service.port out of range: {svc.port}")
     if min(numbers) < 1:
-        raise ConfigError("service batch_size, max_age_s, max_queue and max_body_bytes must be at least 1")
+        raise ConfigError("service max_age_s, max_queue and max_body_bytes must be at least 1")
     return svc
 
 
-def _sources(data: dict, mapping: Path, under_base) -> dict[str, Path]:
+def _sources(data: dict, under_base) -> dict[str, Path]:
     raw = data.get("sources")
-    if raw is None:
-        return {"generic": mapping}
     if not isinstance(raw, dict) or not raw:
         raise ConfigError("'sources' must map source names to mapping files")
     out = {}
@@ -252,7 +248,7 @@ def _verdict_labels(data: dict) -> dict[str, str]:
     return {**DEFAULT_VERDICT_LABELS, **{str(k): v for k, v in raw.items()}}
 
 
-def _pinned(data: dict) -> frozenset[tuple[str, str]]:
+def _pinned(data: dict, sources: Mapping[str, Path]) -> frozenset[tuple[str, str]]:
     raw = data.get("pinned_observe") or []
     if not isinstance(raw, list):
         raise ConfigError("'pinned_observe' must be a list of \"source:rule_id\"")
@@ -261,5 +257,8 @@ def _pinned(data: dict) -> frozenset[tuple[str, str]]:
         source, sep, rule_id = str(item).partition(":")
         if not sep or not source or not rule_id:
             raise ConfigError(f"pinned_observe entries must be \"source:rule_id\": {item!r}")
+        if source not in sources:
+            raise ConfigError(f"pinned_observe {item!r}: unknown source {source!r} "
+                              f"(sources: {', '.join(sorted(sources))})")
         out.add((source, rule_id))
     return frozenset(out)

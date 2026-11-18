@@ -22,6 +22,18 @@ class PromotionConfig:
     min_fp_precision: float = 0.99
     max_missed_tp: int = 0
 
+    def __post_init__(self) -> None:
+        def whole(v) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool)
+
+        if not whole(self.min_samples) or self.min_samples < 1:
+            raise ValueError(f"min_samples must be a whole number of at least 1, got {self.min_samples!r}")
+        if not whole(self.max_missed_tp) or self.max_missed_tp < 0:
+            raise ValueError(f"max_missed_tp must be a whole number of at least 0, got {self.max_missed_tp!r}")
+        p = self.min_fp_precision
+        if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:
+            raise ValueError(f"min_fp_precision must be between 0 and 1, got {p!r}")
+
 
 @dataclass(frozen=True)
 class RuleStats:

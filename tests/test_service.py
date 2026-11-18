@@ -16,7 +16,7 @@ KEY = "test-ingest-key-0123456789"
 def write_cfg(tmp_path, llm_url, host="127.0.0.1"):
     text = (f"llm: {{base_url: '{llm_url}', concurrency: 2, timeout_s: 5}}\n"
             f"question_pack: '{(ROOT / 'question_packs' / 'web.yaml').as_posix()}'\n"
-            f"mapping: '{(ROOT / 'mappings' / 'generic.yaml').as_posix()}'\n"
+            f"sources: {{generic: '{(ROOT / 'mappings' / 'generic.yaml').as_posix()}'}}\n"
             f"service: {{host: '{host}', port: 0, db_path: s.db}}\n"
             "outputs: [{type: jsonl, path: out/j.jsonl}]\n"
             "promotion: {min_samples: 2}\n")
