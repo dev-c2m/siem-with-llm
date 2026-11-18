@@ -20,6 +20,7 @@ class FakeIndexer:
         self.requests = []
         self.status = []
         self.updated = []
+        self.errors = []  # response bodies for non-2xx answers
         me = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -29,6 +30,8 @@ class FakeIndexer:
                                     "json": json.loads(body) if body else None})
                 status = me.status.pop(0) if me.status else 200
                 out = json.dumps({"updated": me.updated.pop(0) if me.updated else 1, "result": "created"}).encode()
+                if status >= 300 and me.errors:
+                    out = json.dumps(me.errors.pop(0)).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(out)))
@@ -171,3 +174,16 @@ def test_tls_context_accepts_wazuh_default_ca():
     assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
     loose = indexer_ssl_context(None, verify_hostname=False)
     assert loose.verify_mode == ssl.CERT_REQUIRED and not loose.check_hostname
+
+
+def test_error_reason_is_logged(indexer, clock, caplog):
+    caplog.set_level(logging.WARNING)
+    indexer.status = [403]
+    indexer.errors = [{"error": {"root_cause": [{"type": "security_exception",
+                                                 "reason": "no permissions for [indices:data/write/bulk]"}],
+                                 "type": "security_exception", "reason": "outer"}, "status": 403}]
+    s = sink(indexer, clock=clock)
+    s.write(REC)
+    s.process_due()
+    assert "HTTP 403" in caplog.text and "security_exception" in caplog.text
+    assert "indices:data/write/bulk" in caplog.text and "outer" not in caplog.text
