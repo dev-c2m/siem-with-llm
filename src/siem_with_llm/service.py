@@ -106,7 +106,7 @@ class Service:
         self.worker = Worker(self.store, judge, mappings, self.modes, sinks, self.counters,
                              # two rounds per batch keep the server's slots busy while a batch is saved
                              batch_size=2 * judge.concurrency, max_age_s=int(svc.max_age_s),
-                             verdict_labels=cfg.verdict_labels)
+                             verdict_labels=cfg.verdict_labels, retention_days=int(svc.retention_days))
         self.app = ServiceApp(self.store, mappings, self.modes, self.counters, svc.ingest_key(env),
                               max_body_bytes=int(svc.max_body_bytes), max_queue=int(svc.max_queue),
                               verdict_labels=cfg.verdict_labels)

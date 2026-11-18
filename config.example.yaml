@@ -39,6 +39,7 @@ service:
   max_age_s: 600           # older events are recorded as unjudged without the LLM
   max_queue: 10000         # new events get 503 when the queue is this full
   max_body_bytes: 1000000  # maximum request body size
+  retention_days: 0        # delete finished events and unlabeled judgments older than this; 0 keeps all
 
 sources:                   # ingest path /v1/events/<name> -> mapping that reads its events (at least one)
   generic: mappings/generic.yaml

@@ -49,6 +49,7 @@ class ServiceConfig:
     max_age_s: int = 600
     max_queue: int = 10000
     max_body_bytes: int = 1_000_000
+    retention_days: int = 0  # 0 keeps everything
 
     def ingest_key(self, env: Mapping[str, str] | None = None) -> str | None:
         env = os.environ if env is None else env
@@ -173,6 +174,9 @@ def _service(values: dict, under_base) -> ServiceConfig:
         raise ConfigError(f"service.port out of range: {svc.port}")
     if min(numbers) < 1:
         raise ConfigError("service max_age_s, max_queue and max_body_bytes must be at least 1")
+    r = svc.retention_days
+    if isinstance(r, bool) or not isinstance(r, int) or r < 0:
+        raise ConfigError(f"service.retention_days must be a whole number of days (0 keeps everything), got {r!r}")
     return svc
 
 
