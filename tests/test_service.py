@@ -152,3 +152,13 @@ def test_numeric_concurrency_does_not_ask_the_server(tmp_path, llm_stub):
         assert svc.worker.judge.concurrency == 3 and "/props" not in llm_stub.get_paths
     finally:
         svc.stop()
+
+
+def test_concurrency_auto_is_capped(tmp_path, llm_stub, caplog):
+    llm_stub.props_body = json.dumps({"total_slots": 1000}).encode()
+    with caplog.at_level("INFO"):
+        svc = Service(_auto_cfg(tmp_path, llm_stub.url), env={})
+    try:
+        assert svc.worker.judge.concurrency == 64 and "using 64" in caplog.text
+    finally:
+        svc.stop()
