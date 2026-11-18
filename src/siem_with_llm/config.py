@@ -137,6 +137,12 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
 
     mapping = rel("mapping")
     enrich = _section(data, "enrich")
+    sources = _sources(data, mapping, under_base)
+    outputs = _outputs(data, under_base)
+    for i, spec in enumerate(outputs):
+        unknown = sorted(set(spec.get("sources") or ()) - set(sources))
+        if unknown:
+            raise ConfigError(f"outputs[{i}]: unknown sources: {', '.join(unknown)}")
     return Config(
         llm=llm,
         question_pack=rel("question_pack"),  # type: ignore[arg-type]
@@ -145,8 +151,8 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
         policy=_build(PolicyConfig, _section(data, "policy"), "policy"),
         src_window_s=int(enrich.get("src_window_s", 300)),
         service=_service(_section(data, "service"), under_base),
-        sources=_sources(data, mapping, under_base),  # type: ignore[arg-type]
-        outputs=_outputs(data, under_base),
+        sources=sources,  # type: ignore[arg-type]
+        outputs=outputs,
         promotion=_build(PromotionConfig, _section(data, "promotion"), "promotion"),
         pinned_observe=_pinned(data),
     )
@@ -207,7 +213,7 @@ def _outputs(data: dict, under_base) -> tuple[dict, ...]:
 
 
 _INDEXER_KEYS = frozenset({"type", "url", "username", "password_env", "ca_cert", "verify_hostname",
-                           "index_pattern", "write_to_alert", "judgment_index", "max_wait_s"})
+                           "index_pattern", "write_to_alert", "judgment_index", "max_wait_s", "sources"})
 
 
 def _check_indexer(i: int, spec: dict, under_base) -> None:
@@ -223,6 +229,10 @@ def _check_indexer(i: int, spec: dict, under_base) -> None:
         raise ConfigError(f"outputs[{i}]: wazuh_indexer needs a username")
     if spec.get("ca_cert"):
         spec["ca_cert"] = str(under_base(spec["ca_cert"]))
+    if "sources" in spec:
+        names = spec["sources"]
+        if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+            raise ConfigError(f"outputs[{i}]: wazuh_indexer sources must be a list of source names")
 
 
 def _pinned(data: dict) -> frozenset[tuple[str, str]]:

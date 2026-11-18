@@ -3,11 +3,15 @@
 By default the judgment is added to the original alert document as an `ai` object. The alert is
 often not indexed yet when the judgment is ready (Filebeat ships it a few seconds later), so writes
 are queued and retried in a background thread until the alert shows up or max_wait_s passes.
+
+Failures that are about the indexer rather than one alert (unreachable, wrong password, missing
+permission, overloaded) pause all writes with a backoff and are logged once, not once per alert.
 """
 
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import logging
 import ssl
@@ -16,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 
@@ -25,6 +29,8 @@ from .outputs import ai_fields
 log = logging.getLogger(__name__)
 
 _UPDATE_SCRIPT = "ctx._source.ai = params.ai"
+_INDEXER_WIDE_HTTP = frozenset({401, 403, 429})
+_STILL_FAILING_LOG_S = 300.0
 
 
 @dataclass
@@ -72,7 +78,7 @@ class WazuhIndexerSink:
                  ca_cert: str | None = None, verify_hostname: bool = True, max_wait_s: float = 300.0,
                  retry_delays_s: Sequence[float] = (2, 5, 10, 30, 60), timeout_s: float = 10.0,
                  clock: Callable[[], float] = time.monotonic, start_thread: bool = True,
-                 max_pending: int = 10000, poll_s: float = 0.5):
+                 max_pending: int = 10000, poll_s: float = 0.5, sources: Collection[str] | None = None):
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError(f"indexer url must be http(s)://host[:port]: {url!r}")
@@ -80,6 +86,7 @@ class WazuhIndexerSink:
         self.index_pattern, self.write_to_alert, self.judgment_index = index_pattern, write_to_alert, judgment_index
         self.max_wait_s, self.retry_delays_s, self.timeout_s = max_wait_s, tuple(retry_delays_s), timeout_s
         self.max_pending, self._clock = max_pending, clock
+        self.sources = None if sources is None else frozenset(sources)  # None: every source
         port = parts.port or (443 if parts.scheme == "https" else 80)
         self.name = f"wazuh_indexer:{parts.hostname}:{port}"
         token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
@@ -91,10 +98,20 @@ class WazuhIndexerSink:
         self._queue: deque[_Entry] = deque()
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        # Indexer-wide failure state; only the processing thread touches it.
+        self._failures = 0
+        self._paused_until = 0.0
+        self._down_reason: str | None = None
+        self._down_logged_at = 0.0
         self._thread: threading.Thread | None = None
         if start_thread:
             self._thread = threading.Thread(target=self._run, args=(poll_s,), name=self.name, daemon=True)
             self._thread.start()
+
+    @property
+    def replay_window_s(self) -> float:
+        """The service re-sends judgments this recent at start, since the queue is only in memory."""
+        return self.max_wait_s
 
     @property
     def pending(self) -> int:
@@ -102,6 +119,8 @@ class WazuhIndexerSink:
             return len(self._queue)
 
     def write(self, record: dict) -> None:
+        if self.sources is not None and record.get("source") not in self.sources:
+            return
         now = self._clock()
         with self._lock:
             if len(self._queue) >= self.max_pending:
@@ -111,35 +130,86 @@ class WazuhIndexerSink:
 
     def process_due(self) -> int:
         now = self._clock()
+        if now < self._paused_until:
+            return 0
         with self._lock:
             due = [e for e in self._queue if e.next_try <= now]
             if due:
                 self._queue = deque(e for e in self._queue if e.next_try > now)
-        done, retry = 0, []
-        for e in due:
-            eid = e.record.get("event_id")
-            try:
-                self._send(e.record)
-                done += 1
-                continue
-            except _NotIndexedYet:
-                log.debug("%s: event %s not indexed yet", self.name, eid)
-            except urllib.error.HTTPError as exc:
-                log.warning("%s: event %s: HTTP %s %s", self.name, eid, exc.code, _error_reason(exc))
-            except (OSError, ValueError) as exc:
-                log.warning("%s: event %s: %s", self.name, eid, type(exc).__name__)
-            now = self._clock()
-            if now - e.first_seen >= self.max_wait_s:
-                log.warning("%s: gave up on event %s after %d attempts", self.name, eid, e.attempt + 1)
-                done += 1
-                continue
-            e.next_try = now + self.retry_delays_s[min(e.attempt, len(self.retry_delays_s) - 1)]
-            e.attempt += 1
-            retry.append(e)
-        if retry:
-            with self._lock:
-                self._queue.extend(retry)
+        done, tried, untried = 0, [], deque(due)
+        try:
+            while untried:
+                e = untried.popleft()
+                kind, reason = self._attempt(e.record)
+                if kind == "ok":
+                    done += 1
+                    self._indexer_up()
+                    continue
+                tried.append(e)
+                now = self._clock()
+                if kind == "indexer":
+                    e.attempt += 1
+                    self._indexer_down(reason, now, len(untried) + len(tried) + self.pending)
+                    break  # the rest waits for the pause instead of each hitting the same failure
+                eid = e.record.get("event_id")
+                if kind == "wait":
+                    self._indexer_up()
+                    log.debug("%s: event %s not indexed yet", self.name, eid)
+                else:
+                    log.log(logging.WARNING if e.attempt == 0 else logging.DEBUG,
+                            "%s: event %s: %s", self.name, eid, reason)
+                e.next_try = now + self._delay(e.attempt)
+                e.attempt += 1
+        finally:
+            done += self._requeue(tried + list(untried), self._clock())
         return done
+
+    def _attempt(self, record: dict) -> tuple[str, str]:
+        """("ok" | "wait" | "event" | "indexer", reason); "indexer" means no alert can be written now."""
+        try:
+            self._send(record)
+            return "ok", ""
+        except _NotIndexedYet:
+            return "wait", ""
+        except urllib.error.HTTPError as exc:
+            reason = f"HTTP {exc.code} {_error_reason(exc)}".rstrip()
+            wide = exc.code in _INDEXER_WIDE_HTTP or exc.code >= 500
+            return ("indexer" if wide else "event"), reason
+        except (OSError, http.client.HTTPException) as exc:
+            return "indexer", type(exc).__name__
+        except Exception as exc:  # noqa: BLE001 - one bad record or response must not lose the queue
+            return "event", type(exc).__name__
+
+    def _delay(self, attempt: int) -> float:
+        return self.retry_delays_s[min(attempt, len(self.retry_delays_s) - 1)]
+
+    def _requeue(self, entries: list[_Entry], now: float) -> int:
+        keep = [e for e in entries if now - e.first_seen < self.max_wait_s]
+        expired = len(entries) - len(keep)
+        if expired:
+            oldest = next(e for e in entries if now - e.first_seen >= self.max_wait_s)
+            log.warning("%s: gave up on %d judgments not written within %.0fs (e.g. event %s)",
+                        self.name, expired, self.max_wait_s, oldest.record.get("event_id"))
+        if keep:
+            with self._lock:
+                self._queue.extend(keep)
+        return expired
+
+    def _indexer_down(self, reason: str, now: float, waiting: int) -> None:
+        self._paused_until = now + self._delay(self._failures)
+        self._failures += 1
+        if reason != self._down_reason:
+            log.warning("%s: indexer failing (%s); %d judgments waiting, retrying with backoff",
+                        self.name, reason, waiting)
+            self._down_reason, self._down_logged_at = reason, now
+        elif now - self._down_logged_at >= _STILL_FAILING_LOG_S:
+            log.warning("%s: indexer still failing (%s); %d judgments waiting", self.name, reason, waiting)
+            self._down_logged_at = now
+
+    def _indexer_up(self) -> None:
+        if self._down_reason is not None:
+            log.info("%s: indexer reachable again", self.name)
+        self._failures, self._paused_until, self._down_reason = 0, 0.0, None
 
     def _send(self, record: dict) -> None:
         eid = str(record["event_id"])
@@ -152,7 +222,8 @@ class WazuhIndexerSink:
         else:
             body = {"event_id": eid, "source": record.get("source"), "rule_id": record.get("rule_id"),
                     "ai": ai_fields(record)}
-            self._request("PUT", f"/{self.judgment_index}/_doc/{quote(eid, safe='')}", body)
+            doc_id = quote(f"{record.get('source')}:{eid}", safe="")
+            self._request("PUT", f"/{self.judgment_index}/_doc/{doc_id}", body)
 
     def _request(self, method: str, path: str, body: dict) -> dict:
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode("utf-8"), method=method,

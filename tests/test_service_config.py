@@ -64,3 +64,29 @@ def test_wazuh_indexer_output_validation(tmp_path):
 def test_wazuh_indexer_rejects_password_in_file(tmp_path):
     with pytest.raises(ConfigError, match="password_env"):
         _cfg(tmp_path, "[{type: wazuh_indexer, url: 'https://127.0.0.1:9201', username: svc, password: x}]")
+
+
+def test_wazuh_indexer_sources(tmp_path):
+    p = tmp_path / "c.yaml"
+    base = ("llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nmapping: m.yaml\n"
+            "sources: {generic: g.yaml, wazuh: w.yaml}\n")
+    out = "outputs: [{type: wazuh_indexer, url: 'https://127.0.0.1:9201', username: svc, sources: %s}]\n"
+    p.write_text(base + out % "[wazuh]", encoding="utf-8")
+    assert load_config(p, env={}).outputs[0]["sources"] == ["wazuh"]
+    p.write_text(base + out % "[nope]", encoding="utf-8")
+    with pytest.raises(ConfigError, match="nope"):
+        load_config(p, env={})
+    p.write_text(base + out % "wazuh", encoding="utf-8")
+    with pytest.raises(ConfigError, match="list"):
+        load_config(p, env={})
+
+
+def test_indexer_defaults_to_wazuh_sources():
+    from siem_with_llm.mapping import load_mapping
+    from siem_with_llm.service import with_indexer_sources
+    mappings = {"generic": load_mapping(ROOT / "mappings" / "generic.yaml"),
+                "wz": load_mapping(ROOT / "mappings" / "wazuh.yaml")}
+    outputs = ({"type": "jsonl", "path": "x"}, {"type": "wazuh_indexer", "url": "https://h", "username": "u"},
+               {"type": "wazuh_indexer", "url": "https://h", "username": "u", "sources": ["generic"]})
+    got = with_indexer_sources(outputs, mappings)
+    assert got[0] == outputs[0] and got[1]["sources"] == ["wz"] and got[2]["sources"] == ["generic"]

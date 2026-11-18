@@ -141,7 +141,8 @@ def test_separate_index_mode(indexer):
     s.write(REC)
     assert s.process_due() == 1
     r = indexer.requests[0]
-    assert r["method"] == "PUT" and r["path"] == "/siem-with-llm-judgments/_doc/1793610025.112971"
+    # source in the id: two sources may use the same event id
+    assert r["method"] == "PUT" and r["path"] == "/siem-with-llm-judgments/_doc/wazuh%3A1793610025.112971"
     assert r["json"]["ai"] == ai_fields(REC) and r["json"]["event_id"] == REC["event_id"]
 
 
@@ -200,3 +201,92 @@ def test_update_by_query_failure_reason_is_logged(indexer, clock, caplog):
     s.write(REC)
     s.process_due()
     assert "security_exception" in caplog.text and "indices:data/write/index" in caplog.text
+
+
+def test_unexpected_error_keeps_the_pass_queued(indexer, clock):
+    import http.client
+    s = sink(indexer, clock=clock)
+    for i in range(3):
+        s.write(dict(REC, event_id=f"e{i}"))
+    calls = []
+
+    def cut_short(method, path, body):
+        calls.append(path)
+        raise http.client.IncompleteRead(b"{")  # indexer restarted mid-response
+
+    s._request = cut_short
+    assert s.process_due() == 0 and s.pending == 3 and len(calls) == 1
+
+
+def test_bad_record_does_not_lose_the_others(indexer, clock):
+    s = sink(indexer, clock=clock)
+    s.write(dict(REC, event_id="bad"))
+    s.write(REC)
+    real = s._send
+
+    def send(record):
+        if record["event_id"] == "bad":
+            raise TypeError("unexpected value")
+        real(record)
+
+    s._send = send
+    assert s.process_due() == 1 and s.pending == 1
+
+
+def test_indexer_wide_failure_pauses_and_logs_once(indexer, clock, caplog):
+    caplog.set_level(logging.DEBUG)
+    indexer.status = [401] * 3
+    s = sink(indexer, clock=clock)
+    for i in range(5):
+        s.write(dict(REC, event_id=f"e{i}"))
+    assert s.process_due() == 0 and len(indexer.requests) == 1 and s.pending == 5
+    clock.advance(1.0)
+    assert s.process_due() == 0 and len(indexer.requests) == 1  # paused
+    clock.advance(1.1)
+    s.process_due()
+    assert len(indexer.requests) == 2
+    clock.advance(5.1)
+    s.process_due()
+    assert len(indexer.requests) == 3
+    assert caplog.text.count("indexer failing") == 1 and "HTTP 401" in caplog.text
+    clock.advance(10.1)
+    assert s.process_due() == 5 and s.pending == 0 and "indexer reachable again" in caplog.text
+
+
+def test_unreachable_indexer_costs_one_timeout_per_pass(clock):
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False, timeout_s=1)
+    calls = []
+    real = s._request
+
+    def counted(*args):
+        calls.append(1)
+        return real(*args)
+
+    s._request = counted
+    for i in range(4):
+        s.write(dict(REC, event_id=f"e{i}"))
+    s.process_due()
+    assert len(calls) == 1 and s.pending == 4
+
+
+def test_give_ups_during_an_outage_are_one_line(indexer, clock, caplog):
+    caplog.set_level(logging.WARNING)
+    indexer.status = [503] * 100
+    s = sink(indexer, clock=clock, max_wait_s=30)
+    for i in range(5):
+        s.write(dict(REC, event_id=f"e{i}"))
+    for _ in range(10):
+        s.process_due()
+        clock.advance(10)
+    assert s.pending == 0 and caplog.text.count("gave up") == 1 and "5 judgments" in caplog.text
+
+
+def test_only_configured_sources_are_written(indexer):
+    s = sink(indexer, sources={"wazuh"})
+    s.write(dict(REC, source="generic"))
+    s.write(REC)
+    assert s.pending == 1 and s.process_due() == 1 and len(indexer.requests) == 1
+
+
+def test_replay_window_is_max_wait(indexer):
+    assert sink(indexer, max_wait_s=42).replay_window_s == 42

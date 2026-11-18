@@ -60,6 +60,8 @@ outputs:                   # where judgments are sent
   #   write_to_alert: true   # false writes to judgment_index instead of the alert
   #   judgment_index: siem-with-llm-judgments
   #   max_wait_s: 300        # how long to wait for the alert to be indexed
+  #                          # judgments from this long before a restart are written again at start
+  #   sources: [wazuh]       # sources written here; default: sources with a Wazuh mapping
 
 promotion:                 # criteria for auto_close, from per-rule feedback
   min_samples: 500
