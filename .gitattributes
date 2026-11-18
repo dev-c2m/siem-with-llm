@@ -1,0 +1,2 @@
+integrations/wazuh/custom-siem-with-llm text eol=lf
+integrations/wazuh/*.py text eol=lf
