@@ -21,6 +21,7 @@ policy:
   t_attack: 0.5
   t_success: 0.5
   t_benign: 0.7
+  t_failed: 0.5                    # with the "failed" question: below this an attack's outcome is unknown (uncertain)
   min_confidence: 0.7              # below this the verdict is uncertain (human review)
   min_coverage: 0.5
   auto_close_min_confidence: 0.95  # minimum confidence to auto-close in auto_close mode (fp only)

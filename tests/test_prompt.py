@@ -24,7 +24,7 @@ ENR = Enrichment(resp_ratio=None, src_alert_count=3, src_is_partner=False)
 
 def test_web_pack_has_required_questions():
     pack = load_pack(WEB)
-    assert [q.key for q in pack.questions] == ["attack", "success", "benign"]
+    assert [q.key for q in pack.questions] == ["attack", "success", "failed", "benign"]
 
 
 def test_pack_missing_key_raises(tmp_path):

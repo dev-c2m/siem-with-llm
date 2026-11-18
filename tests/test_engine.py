@@ -14,9 +14,9 @@ PACK = load_pack(ROOT / "question_packs" / "web.yaml")
 MAP = load_mapping(ROOT / "mappings" / "generic.yaml")
 
 
-def by_question(a, s, b):
+def by_question(a, s, b, f=0.99):
     """Fake LLM answer per question key, found by the question text the pack puts in the prompt."""
-    answers = {"attack": a, "success": s, "benign": b}
+    answers = {"attack": a, "success": s, "benign": b, "failed": f}
     texts = {q.text: q.key for q in PACK.questions}
 
     def answer(msgs):
@@ -33,7 +33,7 @@ def test_judge_returns_in_order_with_decisions():
     out = j.judge(alerts(3))
     assert [x.alert.event_id for x in out] == ["e0", "e1", "e2"]
     assert all(x.decision.verdict == "tp_failed" for x in out)
-    assert set(out[0].probes) == {"attack", "success", "benign"}
+    assert set(out[0].probes) == {"attack", "success", "failed", "benign"}
     assert out[2].enrichment.src_alert_count == 3 and out[0].model == "fake"
     assert all(x.latency_ms >= 0 for x in out)
 
