@@ -47,7 +47,7 @@ def render_alert(alert: Alert, enr: Enrichment) -> str:
         "<alert>",
         f"rule={t('rule_id')} level={t('level')} desc={t('description')}",
         f"src_ip={t('src_ip')} reputation={t('ip_reputation')} "
-        f"partner={'yes' if enr.src_is_partner else 'no'} alerts_from_src_window={enr.src_alert_count}",
+        f"block_exempt={'yes' if enr.src_is_block_exempt else 'no'} alerts_from_src_window={enr.src_alert_count}",
         f"asset={t('asset')} dst={t('dst')}",
         f"response status={t('status')} size={size} ratio={ratio}",
         f"device_action={t('device_action')}",

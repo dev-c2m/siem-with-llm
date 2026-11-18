@@ -18,8 +18,8 @@ def A(device_action=None):
                  device_action=device_action)
 
 
-E = Enrichment(resp_ratio=None, src_alert_count=1, src_is_partner=False)
-EP = Enrichment(resp_ratio=None, src_alert_count=1, src_is_partner=True)
+E = Enrichment(resp_ratio=None, src_alert_count=1, src_is_block_exempt=False)
+EP = Enrichment(resp_ratio=None, src_alert_count=1, src_is_block_exempt=True)
 
 
 def R():
@@ -51,11 +51,11 @@ def test_invalid_probe_is_uncertain():
     assert decide(missing, A(), E, CFG, "auto_close", R()).verdict == "uncertain"
 
 
-def test_partner_rules_override_mode():
+def test_block_exempt_rules_override_mode():
     d = decide(P(0.10, 0.0, 0.9), A("Blocked"), EP, CFG, "observe", R())
-    assert (d.verdict, d.confidence, d.ai_action) == ("blocked_partner_suspect", 1.0, "prioritize")
+    assert (d.verdict, d.confidence, d.ai_action) == ("block_exempt_check", 1.0, "prioritize")
     d = decide(P(0.80, 0.0, 0.0), A(), EP, CFG, "observe", R())
-    assert d.verdict == "blocked_partner_suspect" and d.confidence == pytest.approx(0.8)
+    assert d.verdict == "block_exempt_check" and d.confidence == pytest.approx(0.8)
 
 
 def test_auto_close_only_confident_fp():

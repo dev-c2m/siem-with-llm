@@ -33,7 +33,7 @@ def test_all_escalated_gives_none():
 
 @pytest.mark.parametrize("verdict,label,missed", [
     ("fp", "tp_failed", True), ("fp", "tp_success", True), ("tp_failed", "tp_success", True),
-    ("uncertain", "tp_success", False), ("blocked_partner_suspect", "tp_failed", False),
+    ("uncertain", "tp_success", False), ("block_exempt_check", "tp_failed", False),
     ("unjudged", "tp_success", False), ("tp_success_suspect", "fp", False), ("fp", "fp", False),
 ])
 def test_is_missed_tp(verdict, label, missed):

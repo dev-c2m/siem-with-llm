@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 
 from .models import Judgment
 
-ESCALATED = frozenset({"uncertain", "blocked_partner_suspect"})  # verdicts handed to a human
+ESCALATED = frozenset({"uncertain", "block_exempt_check"})  # verdicts handed to a human
 
 
 @dataclass

@@ -19,7 +19,7 @@ def mk(**kw):
     return Alert(**base)
 
 
-ENR = Enrichment(resp_ratio=None, src_alert_count=3, src_is_partner=False)
+ENR = Enrichment(resp_ratio=None, src_alert_count=3, src_is_block_exempt=False)
 
 
 def test_web_pack_has_required_questions():
@@ -39,7 +39,7 @@ def test_untrusted_fields_only_in_untrusted_block():
     text = render_alert(mk(), ENR)
     trusted, untrusted = text.split("<untrusted_attacker_controlled>")
     assert "sqlmap" not in trusted and 'user_agent="sqlmap"' in untrusted
-    assert "alerts_from_src_window=3" in trusted and "partner=no" in trusted
+    assert "alerts_from_src_window=3" in trusted and "block_exempt=no" in trusted
 
 
 def test_untrusted_breakout_neutralized():
