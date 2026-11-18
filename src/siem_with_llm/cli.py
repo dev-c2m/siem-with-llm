@@ -56,6 +56,8 @@ def _read_jsonl(path: Path) -> list[tuple[int, dict]]:
 
 
 def _mapping_path(cfg: Config, source: str | None, mapping_path: str | None) -> Path:
+    if mapping_path and source is not None:
+        raise InputError("use --source or --mapping, not both")
     if mapping_path:
         return Path(mapping_path)
     if source is not None:

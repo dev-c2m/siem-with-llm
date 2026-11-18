@@ -119,3 +119,13 @@ def test_judge_needs_source_when_several(tmp_path, llm_stub, capsys):
     assert main(["judge", "--config", str(cfg), "--input", str(events), "--source", "generic"]) == 0
     assert main(["judge", "--config", str(cfg), "--input", str(events), "--source", "nope"]) == 2
     assert "unknown source" in capsys.readouterr().err
+
+
+def test_source_and_mapping_together_is_an_error(tmp_path, llm_stub, capsys):
+    data = tmp_path / "d.jsonl"
+    data.write_text(json.dumps({"id": "k1", "rule_id": "31103", "label": "fp"}) + "\n", encoding="utf-8")
+    cfg = _two_source_cfg(tmp_path, llm_stub.url)
+    mapping = str(ROOT / "mappings/generic.yaml")
+    assert main(["eval", "--config", str(cfg), "--dataset", str(data), "--source", "generic",
+                 "--mapping", mapping]) == 2
+    assert "not both" in capsys.readouterr().err
