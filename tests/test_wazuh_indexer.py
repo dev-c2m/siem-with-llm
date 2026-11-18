@@ -159,3 +159,15 @@ def test_background_thread_delivers(indexer):
         threading.Event().wait(0.02)
     s.close()
     assert len(indexer.requests) == 1
+
+
+def test_tls_context_accepts_wazuh_default_ca():
+    import ssl
+
+    from siem_with_llm.wazuh_indexer import indexer_ssl_context
+    ctx = indexer_ssl_context(None, verify_hostname=True)
+    # Wazuh's generated root CA has no keyUsage extension, which X509 strict mode (Python 3.13+) rejects.
+    assert not ctx.verify_flags & getattr(ssl, "VERIFY_X509_STRICT", 0)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    loose = indexer_ssl_context(None, verify_hostname=False)
+    assert loose.verify_mode == ssl.CERT_REQUIRED and not loose.check_hostname
