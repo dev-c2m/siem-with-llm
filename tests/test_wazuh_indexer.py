@@ -77,8 +77,8 @@ def sink(ix, clock=None, password="pw", **kw):
 
 
 def test_ai_fields_drop_identity_keys():
-    assert set(ai_fields(dict(REC, alert_time="2026-11-17T15:30:00Z"))) == {"verdict", "confidence", "ai_action", "risk_score", "mode", "probs", "model",
-                                   "judged_at"}
+    assert set(ai_fields(dict(REC, alert_time="2026-11-17T15:30:00Z"))) == {
+        "verdict", "confidence", "ai_action", "risk_score", "mode", "probs", "model", "judged_at"}
 
 
 def test_updates_alert_with_ai_only(indexer):
@@ -294,8 +294,10 @@ def test_replay_window_is_max_wait(indexer):
 
 def test_day_indices_use_utc_and_previous_day():
     # an alert at 00:30 +09:00 is 15:30 UTC the day before
-    assert target_indices("wazuh-alerts-4.x-*", "2026-11-17T15:30:00Z") ==         "wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16"
-    assert target_indices("wazuh-alerts-4.x-*", "2026-03-01T00:10:00Z") ==         "wazuh-alerts-4.x-2026.03.01,wazuh-alerts-4.x-2026.02.28"
+    assert target_indices("wazuh-alerts-4.x-*", "2026-11-17T15:30:00Z") == \
+        "wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16"
+    assert target_indices("wazuh-alerts-4.x-*", "2026-03-01T00:10:00Z") == \
+        "wazuh-alerts-4.x-2026.03.01,wazuh-alerts-4.x-2026.02.28"
 
 
 @pytest.mark.parametrize("pattern, alert_time", [
