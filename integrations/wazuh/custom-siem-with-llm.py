@@ -4,6 +4,7 @@ integratord runs it once per alert: argv[1] = alert file, argv[2] = api_key, arg
 Standard library only. It never retries: if the service is down the alert simply stays unjudged.
 """
 
+import http.client
 import sys
 import urllib.error
 import urllib.request
@@ -32,7 +33,7 @@ def main(argv: list) -> int:
         return 1
     try:
         status = post_alert(argv[1], argv[2], argv[3])
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         print(f"siem-with-llm: post failed: {type(e).__name__}", file=sys.stderr)
         return 1
     if not 200 <= status < 300:
