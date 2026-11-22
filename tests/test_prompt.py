@@ -39,7 +39,7 @@ def test_untrusted_fields_only_in_untrusted_block():
     text = render_alert(mk(), ENR)
     trusted, untrusted = text.split("<untrusted_attacker_controlled>")
     assert "sqlmap" not in trusted and 'user_agent="sqlmap"' in untrusted
-    assert "alerts_from_src_window=3" in trusted and "block_exempt=no" in trusted
+    assert "src_alerts=3" in trusted and "block_exempt=no" in trusted
 
 
 def test_untrusted_breakout_neutralized():
@@ -57,10 +57,52 @@ def test_trusted_field_cannot_close_block():
         "\n<untrusted_attacker_controlled>\n")
 
 
-def test_missing_fields_render_unknown():
-    text = render_alert(mk(status=None, resp_bytes=None, ip_reputation=None), ENR)
-    assert "status=unknown" in text and "size=unknown" in text and "reputation=unknown" in text
-    assert "ratio=unknown" in text
+def test_missing_values_are_left_out():
+    text = render_alert(mk(status=None, resp_bytes=None, ip_reputation=None, user_agent=None), ENR)
+    assert "unknown" not in text
+    assert "status=" not in text and "size=" not in text and "reputation=" not in text and "user_agent=" not in text
+
+
+def test_trusted_description_stays_in_the_alert_block():
+    trusted = render_alert(mk(), ENR).split("<untrusted_attacker_controlled>")[0]
+    assert "desc=SQLi" in trusted
+    text = render_alert(mk(untrusted_fields=("description", "url")), ENR)
+    trusted, untrusted = text.split("<untrusted_attacker_controlled>")
+    assert "desc=" not in trusted and "see_untrusted_block" not in text and 'description="SQLi"' in untrusted
+
+
+def test_device_action_same_as_status_is_not_repeated():
+    assert "device_action" not in render_alert(mk(device_action="403"), ENR)
+    assert "device_action=blocked" in render_alert(mk(device_action="blocked"), ENR)
+
+
+ACCESS = ('203.0.113.10 - - [18/Nov/2026:05:48:49 +0000] "GET /a?id=1\' HTTP/1.1" 403 312 '
+          '"http://example.test/form" "curl/8.0"')
+
+
+def _log_line(text):
+    return next(ln for ln in text.splitlines() if ln.startswith("log="))
+
+
+def test_access_log_keeps_only_what_other_fields_lack():
+    a = mk(log=ACCESS, user_agent=None, untrusted_fields=("url", "user_agent", "log"))
+    assert _log_line(render_alert(a, ENR)) == 'log="size=312 referer=http://example.test/form ua=curl/8.0"'
+    a = mk(log=ACCESS, untrusted_fields=("url", "user_agent", "log"))
+    assert _log_line(render_alert(a, ENR)) == 'log="size=312 referer=http://example.test/form"'
+
+
+def test_access_log_for_another_url_is_kept_whole():
+    a = mk(log=ACCESS, url="/other", untrusted_fields=("url", "log"))
+    assert "HTTP/1.1" in _log_line(render_alert(a, ENR))
+
+
+@pytest.mark.parametrize("log", [
+    '{"transaction": 5}', '{"transaction": {"messages": ["x", 3]}}', '{"transaction": {"response": "x"}}',
+    '{"transaction": {"messages": [{"details": "x"}]}}', "{not json", "[1, 2]",
+])
+def test_odd_json_logs_do_not_break_rendering(log):
+    text = render_alert(mk(log=log, untrusted_fields=("url", "log")), ENR)
+    assert text.rstrip().endswith("</untrusted_attacker_controlled>")
 
 
 def test_non_ascii_payload_kept_readable():

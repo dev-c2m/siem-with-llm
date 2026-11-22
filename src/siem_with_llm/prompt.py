@@ -3,59 +3,125 @@
 SIEM-produced values (rule, level, ...) go in the <alert> block. Values an attacker controls (URL,
 User-Agent, ...) go only in the <untrusted_attacker_controlled> block, JSON-escaped and with `</`
 neutralized, so a newline or closing tag cannot break out of the block.
+
+The block is kept short because every question re-reads the whole prompt: missing values are left
+out, and a raw log keeps only what the other fields do not already show.
 """
 
 from __future__ import annotations
 
 import json
+import re
 
 from .models import Alert, Enrichment
 from .questions import Question, QuestionPack
 
-UNKNOWN = "unknown"
 UNTRUSTED_TAG = "untrusted_attacker_controlled"
 _SEE_UNTRUSTED = "see_untrusted_block"
 MAX_UNTRUSTED_CHARS = 1000
+_MAX_RULE_DATA_CHARS = 80
+
+# Combined or common access log: ip - user [time] "METHOD url proto" status size "referer" "ua"
+_ACCESS_LOG = re.compile(
+    r'^\S+ \S+ \S+ \[[^\]]*\] "(?P<method>\S+) (?P<url>\S+)(?: \S+)?" (?P<status>\d{3}) (?P<size>\S+)'
+    r'(?: "(?P<ref>[^"]*)" "(?P<ua>[^"]*)")?\s*$'
+)
 
 
 def _trusted(alert: Alert, name: str) -> str:
     if name in alert.untrusted_fields:
         return _SEE_UNTRUSTED
-    v = getattr(alert, name)
-    if v is None:
-        return UNKNOWN
     # SIEM values can still embed event content, so keep them on one line and without closing tags.
-    return " ".join(str(v).split()).replace("</", "<\\/")
+    return " ".join(str(getattr(alert, name)).split()).replace("</", "<\\/")
 
 
 def _untrusted(value: object) -> str:
-    if value is None:
-        return UNKNOWN
     s = str(value)
     if len(s) > MAX_UNTRUSTED_CHARS:
         s = s[:MAX_UNTRUSTED_CHARS] + "...[truncated]"
     return json.dumps(s, ensure_ascii=False).replace("</", "<\\/")
 
 
+def _access_log_rest(alert: Alert, m: re.Match) -> str:
+    if alert.url and m["url"] != alert.url:
+        return alert.log
+    parts = [f"size={m['size']}"]
+    if m["ref"] not in (None, "", "-"):
+        parts.append(f"referer={m['ref']}")
+    if m["ua"] not in (None, "", "-") and not alert.user_agent:
+        parts.append(f"ua={m['ua']}")
+    return " ".join(parts)
+
+
+def _modsec_rest(log: str) -> str:
+    """The rule messages of a ModSecurity audit record; the request itself is in other fields."""
+    try:
+        tx = json.loads(log)["transaction"]
+    except (ValueError, KeyError, TypeError):
+        return log
+    if not isinstance(tx, dict):
+        return log
+    out = []
+    for msg in tx.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        d = msg.get("details") if isinstance(msg.get("details"), dict) else {}
+        piece = str(msg.get("message", ""))
+        if d.get("ruleId"):
+            piece += f" [{d['ruleId']}]"
+        if d.get("data"):
+            piece += f" data={str(d['data'])[:_MAX_RULE_DATA_CHARS]}"
+        out.append(piece)
+    resp = tx.get("response") if isinstance(tx.get("response"), dict) else {}
+    head = f"http_code={resp['http_code']} " if resp.get("http_code") else ""
+    return head + "; ".join(out)
+
+
+def _log_rest(alert: Alert) -> str:
+    m = _ACCESS_LOG.match(alert.log)
+    if m:
+        return _access_log_rest(alert, m)
+    if alert.log.lstrip().startswith("{"):
+        return _modsec_rest(alert.log)
+    return alert.log
+
+
 def render_alert(alert: Alert, enr: Enrichment) -> str:
+    skip = set(alert.untrusted_fields)
     t = lambda name: _trusted(alert, name)  # noqa: E731
-    size = UNKNOWN if alert.resp_bytes is None else f"{alert.resp_bytes}B"
-    if "resp_bytes" in alert.untrusted_fields:
-        size = _SEE_UNTRUSTED
-    ratio = UNKNOWN if enr.resp_ratio is None else f"{enr.resp_ratio:.1f}x baseline"
-    lines = [
-        "<alert>",
-        f"rule={t('rule_id')} level={t('level')} desc={t('description')}",
-        f"src_ip={t('src_ip')} reputation={t('ip_reputation')} "
-        f"block_exempt={'yes' if enr.src_is_block_exempt else 'no'} alerts_from_src_window={enr.src_alert_count}",
-        f"asset={t('asset')} dst={t('dst')}",
-        f"response status={t('status')} size={size} ratio={ratio}",
-        f"device_action={t('device_action')}",
-        "</alert>",
-        f"<{UNTRUSTED_TAG}>",
-    ]
+    head = f"rule={t('rule_id')} level={t('level')}"
+    if alert.description is not None and "description" not in skip:
+        head += f" desc={t('description')}"
+    src = f"src={t('src_ip')}"
+    if alert.ip_reputation is not None:
+        src += f" reputation={t('ip_reputation')}"
+    src += f" block_exempt={'yes' if enr.src_is_block_exempt else 'no'} src_alerts={enr.src_alert_count}"
+    for name in ("asset", "dst"):
+        if getattr(alert, name) is not None and name not in skip:
+            src += f" {name}={t(name)}"
+    rows = [head, src]
+    resp = []
+    if alert.status is not None and "status" not in skip:
+        resp.append(f"status={t('status')}")
+    if alert.resp_bytes is not None and "resp_bytes" not in skip:
+        resp.append(f"size={alert.resp_bytes}B")
+    if enr.resp_ratio is not None:
+        resp.append(f"ratio={enr.resp_ratio:.1f}x baseline")
+    if resp:
+        rows.append(" ".join(resp))
+    # The Wazuh mapping reads device_action from the same field as status; repeating it adds nothing.
+    if alert.device_action is not None and "device_action" not in skip \
+            and str(alert.device_action) != str(alert.status):
+        rows.append(f"device_action={t('device_action')}")
+
+    lines = ["<alert>", *rows, "</alert>", f"<{UNTRUSTED_TAG}>"]
     for name in alert.untrusted_fields:
-        lines.append(f"{name}={_untrusted(getattr(alert, name))}")
+        value = getattr(alert, name)
+        if name == "log" and value:
+            value = _log_rest(alert)
+        if value is None or value == "":
+            continue
+        lines.append(f"{name}={_untrusted(value)}")
     lines.append(f"</{UNTRUSTED_TAG}>")
     return "\n".join(lines)
 
