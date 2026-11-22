@@ -41,6 +41,25 @@ def test_wazuh_description_is_untrusted():
     assert "OR%201=1" not in trusted and "OR%201=1" in untrusted
 
 
+def _rendered_log(name):
+    text = render_alert(normalize(fixture(name), load_mapping(WAZUH)), Enrichment(None, 1, False))
+    return next(ln for ln in text.splitlines() if ln.startswith("log="))
+
+
+def test_modsec_log_is_condensed_to_rule_messages():
+    log = _rendered_log("modsec-audit.json")
+    assert log.startswith('log="http_code=403 ') and "Host header is a numeric IP address" in log
+    assert "client_ip" not in log and "producer" not in log and "truncated" not in log
+
+
+def test_access_log_is_condensed_to_size_and_user_agent():
+    assert _rendered_log("accesslog.json") == 'log="size=162 ua=curl/8.21.0"'
+
+
+def test_error_log_is_kept_whole():
+    assert "Inbound Anomaly Score Exceeded" in _rendered_log("nginx-error.json")
+
+
 def test_fixtures_use_documentation_ips():
     for p in FIXTURES.glob("*.json"):
         for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", p.read_text(encoding="utf-8")):
