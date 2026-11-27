@@ -4,6 +4,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from siem_with_llm.cli import main
 from siem_with_llm.config import load_config
 from siem_with_llm.service import Service
@@ -198,3 +200,46 @@ def test_monitor_reports_llm_worker_db_and_outputs(tmp_path):
 def test_monitor_stall_time_covers_a_slow_batch():
     from siem_with_llm.service import stall_seconds
     assert stall_seconds(llm_timeout_s=30, n_questions=4) == 30 * 4 * 2 + 60
+
+
+def test_db_lock_allows_one_holder(tmp_path):
+    from siem_with_llm.service import DbLock, ServiceLockError
+    first = DbLock(tmp_path / "s.db")
+    with pytest.raises(ServiceLockError, match="another siem-with-llm service"):
+        DbLock(tmp_path / "s.db")
+    first.release()
+    DbLock(tmp_path / "s.db").release()
+
+
+def test_second_service_on_one_database_is_refused(tmp_path, llm_stub):
+    from siem_with_llm.service import ServiceLockError
+    cfg = load_config(write_cfg(tmp_path, llm_stub.url), env={})
+    svc = Service(cfg, env={"SIEM_WITH_LLM_INGEST_KEY": KEY})
+    try:
+        with pytest.raises(ServiceLockError):
+            Service(cfg, env={"SIEM_WITH_LLM_INGEST_KEY": KEY})
+    finally:
+        svc.stop()
+    Service(cfg, env={"SIEM_WITH_LLM_INGEST_KEY": KEY}).stop()  # free again after stop
+
+
+def test_cli_still_reads_the_database_while_the_service_runs(tmp_path, llm_stub, capsys):
+    cfgp = write_cfg(tmp_path, llm_stub.url)
+    svc = Service(load_config(cfgp, env={}), env={"SIEM_WITH_LLM_INGEST_KEY": KEY})
+    try:
+        assert main(["modes", "list", "--config", str(cfgp)]) == 0
+    finally:
+        svc.stop()
+
+
+def test_sigterm_stops_serve_like_ctrl_c():
+    import signal
+    from siem_with_llm.cli import install_stop_signals
+    old = signal.getsignal(signal.SIGTERM)
+    try:
+        install_stop_signals()
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGTERM)
+            time.sleep(0.2)
+    finally:
+        signal.signal(signal.SIGTERM, old)
