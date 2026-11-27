@@ -7,7 +7,7 @@ import os
 import random
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from collections.abc import Callable, Iterable
 from collections.abc import Mapping as MappingABC
 from http.server import ThreadingHTTPServer
@@ -20,9 +20,8 @@ from .engine import Judge
 from .enrich import Enricher, load_block_exempt_cidrs
 from .mapping import Mapping, load_mapping
 from .metrics import Counters
-from .models import DEFAULT_VERDICT_LABELS
 from .modes import RuleModes
-from .outputs import OutputSink, build_sinks, output_record
+from .outputs import OutputSink, build_sinks
 from .questions import load_pack
 from .store import Store
 from .worker import Worker
@@ -69,23 +68,6 @@ def with_indexer_sources(outputs: Iterable[dict], mappings: dict[str, Mapping]) 
                  for o in outputs)
 
 
-def replay_recent(store: Store, sinks: Iterable[OutputSink], now: datetime,
-                  labels: MappingABC[str, str] = DEFAULT_VERDICT_LABELS) -> int:
-    """Hands judgments from the last replay_window_s to sinks that keep a retry queue in memory.
-
-    Their queue is lost on restart; writing again is safe because those writes are idempotent.
-    """
-    n = 0
-    for sink in sinks:
-        window = getattr(sink, "replay_window_s", None)
-        if not window:
-            continue
-        for rec in store.judgments_since(now - timedelta(seconds=window)):
-            sink.write(output_record(rec, labels))
-            n += 1
-    return n
-
-
 def stall_seconds(llm_timeout_s: float, n_questions: int) -> float:
     """How long a worker pass may take before it counts as stuck: each worker thread asks two alerts'
     questions one after another, and every question may run into the LLM timeout."""
@@ -117,11 +99,25 @@ class ServiceMonitor:
                 out.append(problem)
         return out
 
+    def _sink_stats(self) -> list[dict]:
+        return [s.stats() for s in self.sinks if callable(getattr(s, "stats", None))]
+
     def gauges(self) -> dict[str, float]:
         g = {"siem_with_llm_worker_last_pass_seconds": round(self.monotonic() - self.worker.last_pass_at, 3)}
         if self.worker.llm_up is not None:
             g["siem_with_llm_llm_up"] = 1 if self.worker.llm_up else 0
+        stats = self._sink_stats()
+        if stats:
+            g["siem_with_llm_output_pending"] = sum(st["pending"] for st in stats)
+            g["siem_with_llm_output_oldest_seconds"] = max(st["oldest_s"] for st in stats)
         return g
+
+    def counters(self) -> dict[str, float]:
+        stats = self._sink_stats()
+        if not stats:
+            return {}
+        return {"siem_with_llm_output_given_up_total": sum(st["given_up"] for st in stats),
+                "siem_with_llm_output_dropped_total": sum(st["dropped"] for st in stats)}
 
 
 class ServiceLockError(OSError):
@@ -178,15 +174,14 @@ class Service:
         self._lock = DbLock(svc.db_path)
         try:
             judge = build_judge(cfg, env=env)
-            sinks = build_sinks(with_indexer_sources(cfg.outputs, mappings), env)
+            self.store = open_store(svc)
         except Exception:
             self._lock.release()
             raise
         try:
-            self.store = open_store(svc)
+            sinks = build_sinks(with_indexer_sources(cfg.outputs, mappings), env, store=self.store)
         except Exception:
-            for s in sinks:
-                s.close()
+            self.store.close()
             self._lock.release()
             raise
         self.modes = RuleModes(self.store, cfg.promotion, cfg.pinned_observe)
@@ -216,12 +211,6 @@ class Service:
         n = self.store.reset_processing()
         if n:
             log.info("requeued %d events left in processing by the previous run", n)
-        try:
-            n = replay_recent(self.store, self._sinks, datetime.now(timezone.utc), self.cfg.verdict_labels)
-            if n:
-                log.info("re-sent %d recent judgments to outputs with a retry queue", n)
-        except Exception:  # noqa: BLE001 - a failed replay must not stop the service
-            log.exception("could not re-send recent judgments")
         svc = self.cfg.service
         self._http = make_http_server(self.app, svc.host, int(svc.port))
         worker = threading.Thread(target=self.worker.run, args=(self._stop,), name="siem-with-llm-worker",

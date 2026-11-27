@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY,
+    sink TEXT NOT NULL,
+    record TEXT NOT NULL,
+    added_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_sink ON outbox (sink, id);
 CREATE TABLE IF NOT EXISTS feedback (
     source TEXT NOT NULL,
     event_id TEXT NOT NULL,
@@ -265,13 +272,6 @@ class Store:
         rows = self._query("SELECT * FROM judgments WHERE source = ? AND event_id = ?", (source, event_id))
         return _judgment(rows[0]) if rows else None
 
-    def judgments_since(self, since: datetime) -> list[JudgmentRecord]:
-        # judged_at is stored with isoformat(), which drops zero microseconds; compare from the whole second
-        # in SQL (still uses string order) and exactly in Python.
-        rows = self._query("SELECT * FROM judgments WHERE judged_at >= ? ORDER BY judged_at",
-                           (since.replace(microsecond=0).isoformat(),))
-        return [rec for rec in map(_judgment, rows) if rec.judged_at >= since]
-
     def get_mode(self, source: str, rule_id: str) -> str | None:
         rows = self._query("SELECT mode FROM rule_modes WHERE source = ? AND rule_id = ?", (source, rule_id))
         return rows[0]["mode"] if rows else None
@@ -321,6 +321,22 @@ class Store:
     def feedback_label(self, source: str, event_id: str) -> str | None:
         rows = self._query("SELECT label FROM feedback WHERE source = ? AND event_id = ?", (source, event_id))
         return rows[0]["label"] if rows else None
+
+    def outbox_add(self, sink: str, record: dict, added_at: float) -> int:
+        """Keeps an output record until the sink has written it, across restarts."""
+        return self._tx(lambda db: db.execute("INSERT INTO outbox (sink, record, added_at) VALUES (?, ?, ?)",
+                                              (sink, json.dumps(record), added_at)).lastrowid)
+
+    def outbox_load(self, sink: str, limit: int) -> list[tuple[int, dict, float]]:
+        rows = self._query("SELECT id, record, added_at FROM outbox WHERE sink = ? ORDER BY id LIMIT ?", (sink, limit))
+        return [(r["id"], json.loads(r["record"]), r["added_at"]) for r in rows]
+
+    def outbox_delete(self, ids: list[int]) -> None:
+        if ids:
+            self._tx(lambda db: db.executemany("DELETE FROM outbox WHERE id = ?", [(i,) for i in ids]))
+
+    def outbox_count(self, sink: str) -> int:
+        return self._query("SELECT COUNT(*) FROM outbox WHERE sink = ?", (sink,))[0][0]
 
     def scoped_event_ids(self, source: str, bare_id: str) -> list[str]:
         """Judged event ids of the form <bare_id>@<scope> (a range on the primary key, not a scan)."""

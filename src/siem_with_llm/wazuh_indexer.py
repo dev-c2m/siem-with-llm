@@ -3,9 +3,11 @@
 By default the judgment is added to the original alert document as an `ai` object. The alert is
 often not indexed yet when the judgment is ready (Filebeat ships it a few seconds later), so writes
 are queued and retried in a background thread until the alert shows up or max_wait_s passes.
+With a store, the queue is also kept in the database, so a restart does not lose it.
 
 Failures that are about the indexer rather than one alert (unreachable, wrong password, missing
 permission, overloaded) pause all writes with a backoff and are logged once, not once per alert.
+That time does not count toward max_wait_s, and after it every alert gets max_wait_s again.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ class _Entry:
     first_seen: float
     next_try: float
     attempt: int = 0
+    row_id: int | None = None  # its outbox row, when the sink has a store
 
 
 class _NotIndexedYet(Exception):
@@ -106,7 +109,8 @@ class WazuhIndexerSink:
                  ca_cert: str | None = None, verify_hostname: bool = True, max_wait_s: float = 300.0,
                  retry_delays_s: Sequence[float] = (2, 5, 10, 30, 60), timeout_s: float = 10.0,
                  clock: Callable[[], float] = time.monotonic, start_thread: bool = True,
-                 max_pending: int = 10000, poll_s: float = 0.5, sources: Collection[str] | None = None):
+                 max_pending: int = 100_000, poll_s: float = 0.5, sources: Collection[str] | None = None,
+                 store=None):
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError(f"indexer url must be http(s)://host[:port]: {url!r}")
@@ -132,16 +136,23 @@ class WazuhIndexerSink:
         self._down_reason: str | None = None
         self._down_logged_at = 0.0
         self._narrow = True  # off once an alert turns up outside its day index
+        # An outage must not use up an alert's max_wait_s: after it, Wazuh itself needs time to catch up.
+        self._recovered_at = float("-inf")
+        self._given_up = 0
+        self._dropped = 0
+        self._store = store  # siem_with_llm.store.Store: the queue survives a restart
+        if store is not None:
+            now = self._clock()
+            for row_id, record, _ in store.outbox_load(self.name, max_pending):
+                self._queue.append(_Entry(record, now, now, row_id=row_id))
+            if self._queue:
+                log.info("%s: %d judgments from before the restart are waiting to be written",
+                         self.name, len(self._queue))
         self._fallback_after_s = min(_DAY_INDEX_FALLBACK_S, max_wait_s / 2)
         self._thread: threading.Thread | None = None
         if start_thread:
             self._thread = threading.Thread(target=self._run, args=(poll_s,), name=self.name, daemon=True)
             self._thread.start()
-
-    @property
-    def replay_window_s(self) -> float:
-        """The service re-sends judgments this recent at start, since the queue is only in memory."""
-        return self.max_wait_s
 
     def problem(self) -> str | None:
         """For the health check: a fixed phrase while the indexer cannot be written to."""
@@ -152,15 +163,31 @@ class WazuhIndexerSink:
         with self._lock:
             return len(self._queue)
 
+    def stats(self) -> dict[str, float]:
+        now = self._clock()
+        with self._lock:
+            oldest = max((now - e.first_seen for e in self._queue), default=0.0)
+            return {"pending": len(self._queue), "oldest_s": round(oldest, 3),
+                    "given_up": self._given_up, "dropped": self._dropped}
+
     def write(self, record: dict) -> None:
         if self.sources is not None and record.get("source") not in self.sources:
             return
         now = self._clock()
         with self._lock:
             if len(self._queue) >= self.max_pending:
+                self._dropped += 1
                 log.warning("%s: queue full, dropped judgment for event %s", self.name, record.get("event_id"))
                 return
-            self._queue.append(_Entry(record, now, now))
+        row_id = None
+        if self._store is not None:
+            try:
+                row_id = self._store.outbox_add(self.name, record, time.time())
+            except Exception:  # noqa: BLE001 - still try to write it from memory
+                log.exception("%s: could not save judgment for event %s; it is lost on restart",
+                              self.name, record.get("event_id"))
+        with self._lock:
+            self._queue.append(_Entry(record, now, now, row_id=row_id))
 
     def process_due(self) -> int:
         now = self._clock()
@@ -170,19 +197,21 @@ class WazuhIndexerSink:
             due = [e for e in self._queue if e.next_try <= now]
             if due:
                 self._queue = deque(e for e in self._queue if e.next_try > now)
-        done, tried, untried = 0, [], deque(due)
+        done, tried, untried, written = 0, [], deque(due), []
+        down = False
         try:
             while untried:
                 e = untried.popleft()
-                kind, reason = self._attempt(e.record, now - e.first_seen)
+                kind, reason = self._attempt(e.record, self._age(e, now))
                 if kind == "ok":
                     done += 1
+                    written.append(e)
                     self._indexer_up()
                     continue
                 tried.append(e)
                 now = self._clock()
                 if kind == "indexer":
-                    e.attempt += 1
+                    down = True  # the pause backs off; the alert's own retries start over once it ends
                     self._indexer_down(reason, now, len(untried) + len(tried) + self.pending)
                     break  # the rest waits for the pause instead of each hitting the same failure
                 eid = e.record.get("event_id")
@@ -195,8 +224,22 @@ class WazuhIndexerSink:
                 e.next_try = now + self._delay(e.attempt)
                 e.attempt += 1
         finally:
-            done += self._requeue(tried + list(untried), self._clock())
+            expired = self._requeue(tried + list(untried), self._clock(), expire=not down)
+            done += len(expired)
+            self._forget(written + expired)
         return done
+
+    def _age(self, e: _Entry, now: float) -> float:
+        """How long the alert has had to appear in the index while the indexer was reachable."""
+        return now - max(e.first_seen, self._recovered_at)
+
+    def _forget(self, entries: list[_Entry]) -> None:
+        if self._store is None:
+            return
+        try:
+            self._store.outbox_delete([e.row_id for e in entries if e.row_id is not None])
+        except Exception:  # noqa: BLE001 - at worst they are written again after a restart
+            log.exception("%s: could not remove written judgments from the database", self.name)
 
     def _attempt(self, record: dict, age_s: float) -> tuple[str, str]:
         """("ok" | "wait" | "event" | "indexer", reason); "indexer" means no alert can be written now."""
@@ -217,13 +260,16 @@ class WazuhIndexerSink:
     def _delay(self, attempt: int) -> float:
         return self.retry_delays_s[min(attempt, len(self.retry_delays_s) - 1)]
 
-    def _requeue(self, entries: list[_Entry], now: float) -> int:
-        keep = [e for e in entries if now - e.first_seen < self.max_wait_s]
-        expired = len(entries) - len(keep)
+    def _requeue(self, entries: list[_Entry], now: float, expire: bool = True) -> list[_Entry]:
+        """Puts entries back; returns those given up (not indexed within max_wait_s). None while the
+        indexer is down: that time does not count."""
+        keep, expired = [], []
+        for e in entries:
+            (expired if expire and self._age(e, now) >= self.max_wait_s else keep).append(e)
         if expired:
-            oldest = next(e for e in entries if now - e.first_seen >= self.max_wait_s)
-            log.warning("%s: gave up on %d judgments not written within %.0fs (e.g. event %s)",
-                        self.name, expired, self.max_wait_s, oldest.record.get("event_id"))
+            self._given_up += len(expired)
+            log.warning("%s: gave up on %d judgments whose alert was not in the index within %.0fs (e.g. event %s)",
+                        self.name, len(expired), self.max_wait_s, expired[0].record.get("event_id"))
         if keep:
             with self._lock:
                 self._queue.extend(keep)
@@ -243,6 +289,7 @@ class WazuhIndexerSink:
     def _indexer_up(self) -> None:
         if self._down_reason is not None:
             log.info("%s: indexer reachable again", self.name)
+            self._recovered_at = self._clock()
         self._failures, self._paused_until, self._down_reason = 0, 0.0, None
 
     def _send(self, record: dict, age_s: float = 0.0) -> None:
@@ -293,5 +340,8 @@ class WazuhIndexerSink:
         if self._thread is not None:
             self._thread.join(timeout=self.timeout_s + 1)
         left = self.pending
-        if left:
+        if left and self._store is not None:
+            log.info("%s: closed with %d judgments not written yet; they are sent after the next start",
+                     self.name, left)
+        elif left:
             log.warning("%s: closed with %d judgments not written", self.name, left)

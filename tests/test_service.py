@@ -93,33 +93,6 @@ def test_cli_reports_database_errors(tmp_path, llm_stub, capsys):
     assert err.startswith("error: ") and "Traceback" not in err
 
 
-def test_replay_recent_judgments_to_indexer_like_sinks(tmp_path):
-    from datetime import timedelta
-
-    from siem_with_llm.service import replay_recent
-
-    class Replaying:
-        name, replay_window_s = "ix", 300.0
-
-        def __init__(self):
-            self.records = []
-
-        def write(self, r):
-            self.records.append(r)
-
-    class Plain(Replaying):
-        replay_window_s = None
-
-    now = datetime(2026, 11, 18, 1, 0, tzinfo=timezone.utc)
-    store = Store(tmp_path / "s.db")
-    for eid, age in (("old", 301), ("new", 30)):
-        store.save_judgment(JudgmentRecord("wazuh", eid, "31103", "fp", 0.9, "none", 0, "observe", {}, "m", 1.0,
-                                           now - timedelta(seconds=age)))
-    ix, plain = Replaying(), Plain()
-    assert replay_recent(store, [ix, plain], now) == 1
-    assert [r["event_id"] for r in ix.records] == ["new"] and plain.records == []
-
-
 def _auto_cfg(tmp_path, llm_url, concurrency="auto"):
     text = write_cfg(tmp_path, llm_url).read_text(encoding="utf-8").replace("concurrency: 2", f"concurrency: {concurrency}")
     p = tmp_path / "auto.yaml"
@@ -243,3 +216,16 @@ def test_sigterm_stops_serve_like_ctrl_c():
             time.sleep(0.2)
     finally:
         signal.signal(signal.SIGTERM, old)
+
+
+def test_monitor_reports_output_queue_metrics(tmp_path):
+    from siem_with_llm.service import ServiceMonitor
+
+    class Ix:
+        def stats(self):
+            return {"pending": 3, "oldest_s": 12.5, "given_up": 1, "dropped": 2}
+
+    m = ServiceMonitor(_Worker(), [Ix(), object()], Store(tmp_path / "s.db"), stall_s=60, monotonic=lambda: 100.0)
+    g, c = m.gauges(), m.counters()
+    assert g["siem_with_llm_output_pending"] == 3 and g["siem_with_llm_output_oldest_seconds"] == 12.5
+    assert c == {"siem_with_llm_output_given_up_total": 1, "siem_with_llm_output_dropped_total": 2}

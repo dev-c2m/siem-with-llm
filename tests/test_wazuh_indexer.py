@@ -269,9 +269,9 @@ def test_unreachable_indexer_costs_one_timeout_per_pass(clock):
     assert len(calls) == 1 and s.pending == 4
 
 
-def test_give_ups_during_an_outage_are_one_line(indexer, clock, caplog):
+def test_give_ups_are_one_line(indexer, clock, caplog):
     caplog.set_level(logging.WARNING)
-    indexer.status = [503] * 100
+    indexer.updated = [0] * 100
     s = sink(indexer, clock=clock, max_wait_s=30)
     for i in range(5):
         s.write(dict(REC, event_id=f"e{i}"))
@@ -286,10 +286,6 @@ def test_only_configured_sources_are_written(indexer):
     s.write(dict(REC, source="generic"))
     s.write(REC)
     assert s.pending == 1 and s.process_due() == 1 and len(indexer.requests) == 1
-
-
-def test_replay_window_is_max_wait(indexer):
-    assert sink(indexer, max_wait_s=42).replay_window_s == 42
 
 
 def test_day_indices_use_utc_and_previous_day():
@@ -365,3 +361,87 @@ def test_problem_is_set_while_the_indexer_fails(indexer, clock):
     clock.advance(3)
     s.process_due()
     assert s.problem() is None
+
+
+def _outage(indexer, clock, s, seconds):
+    """Indexer answers 503 for about `seconds`; the sink keeps retrying with its backoff."""
+    indexer.status = [503] * 100
+    end = clock.t + seconds
+    while clock.t < end:
+        s.process_due()
+        clock.advance(1)
+    indexer.status = []
+
+
+def test_an_outage_does_not_count_toward_giving_up(indexer, clock):
+    s = sink(indexer, clock=clock, max_wait_s=10)
+    s.write(REC)
+    _outage(indexer, clock, s, 40)
+    clock.advance(60)
+    assert s.process_due() == 1 and s.pending == 0
+    assert s.stats()["given_up"] == 0
+
+
+def test_after_an_outage_alerts_get_a_new_wait_window(indexer, clock):
+    s = sink(indexer, clock=clock, max_wait_s=10)
+    s.write(REC)
+    _outage(indexer, clock, s, 40)
+    clock.advance(60)
+    indexer.updated = [0] * 100  # the alert is not indexed yet: Wazuh catches up after the outage too
+    s.process_due()
+    assert s.pending == 1  # not given up right away
+    for _ in range(15):
+        clock.advance(2)
+        s.process_due()
+    assert s.pending == 0 and s.stats()["given_up"] == 1
+
+
+def test_queue_survives_a_restart(indexer, clock, tmp_path):
+    from siem_with_llm.store import Store
+    store = Store(tmp_path / "s.db")
+    indexer.status = [503] * 10
+    first = sink(indexer, clock=clock, store=store)
+    first.write(REC)
+    first.write(dict(REC, event_id="2"))
+    first.process_due()
+    first.close()
+    indexer.status = []
+    second = sink(indexer, clock=Clock(), store=store)
+    assert second.pending == 2
+    assert second.process_due() == 2 and second.pending == 0
+    assert sink(indexer, clock=Clock(), store=store).pending == 0  # written ones are gone from the database
+
+
+def test_sources_of_another_sink_are_not_loaded(indexer, tmp_path):
+    from siem_with_llm.store import Store
+    store = Store(tmp_path / "s.db")
+    store.outbox_add("wazuh_indexer:elsewhere:9200", {"event_id": "x"}, 0.0)
+    assert sink(indexer, store=store).pending == 0
+
+
+def test_stats_count_waiting_dropped_and_given_up(indexer, clock):
+    s = sink(indexer, clock=clock, max_pending=2, max_wait_s=5)
+    indexer.updated = [0] * 100
+    for i in range(3):
+        s.write(dict(REC, event_id=f"e{i}"))
+    st = s.stats()
+    assert st["pending"] == 2 and st["dropped"] == 1 and st["given_up"] == 0
+    clock.advance(4)
+    assert s.stats()["oldest_s"] == 4
+    for _ in range(10):
+        s.process_due()
+        clock.advance(2)
+    assert s.stats()["given_up"] == 2 and s.stats()["pending"] == 0 and s.stats()["oldest_s"] == 0
+
+
+def test_build_sinks_hands_the_store_to_the_indexer(tmp_path):
+    from siem_with_llm.outputs import build_sinks
+    from siem_with_llm.store import Store
+    store = Store(tmp_path / "s.db")
+    spec = {"type": "wazuh_indexer", "url": "https://127.0.0.1:9", "username": "svc"}
+    [s] = build_sinks([spec], {"SIEM_WITH_LLM_INDEXER_PASSWORD": "pw"}, store=store)
+    try:
+        s.write(REC)
+        assert store.outbox_count(s.name) == 1
+    finally:
+        s.close()
