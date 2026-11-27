@@ -197,3 +197,40 @@ def test_ambiguous_feedback_is_400_and_saves_nothing(tmp_path):
                                                  {"source": "generic", "event_id": "1794.5", "label": "fp"}])
     assert st == 400 and out["index"] == 1 and "1794.5@node-2" in out["error"]
     assert s.feedback_count() == 0
+
+
+class Monitor:
+    def __init__(self, problems=(), gauges=None):
+        self._problems, self._gauges = list(problems), gauges or {}
+
+    def problems(self):
+        return self._problems
+
+    def gauges(self):
+        return self._gauges
+
+
+def test_healthz_is_503_with_the_problems(tmp_path):
+    app, _, _ = make(tmp_path, monitor=Monitor(["llm server not answering"]))
+    assert call(app, "GET", "/healthz", key=None) == (
+        503, {"status": "degraded", "problems": ["llm server not answering"], "pending": 0})
+    (tmp_path / "ok").mkdir()
+    app, _, _ = make(tmp_path / "ok", monitor=Monitor())
+    assert call(app, "GET", "/healthz", key=None) == (200, {"status": "ok", "pending": 0})
+
+
+def test_healthz_is_503_when_a_check_breaks(tmp_path):
+    class Broken(Monitor):
+        def problems(self):
+            raise RuntimeError("secret detail")
+
+    app, _, _ = make(tmp_path, monitor=Broken())
+    st, out = call(app, "GET", "/healthz", key=None)
+    assert st == 503 and out["problems"] == ["health check failed"] and "secret" not in json.dumps(out)
+
+
+def test_metrics_include_monitor_gauges(tmp_path):
+    gauges = {"siem_with_llm_llm_up": 0, "siem_with_llm_worker_last_pass_seconds": 1.5}
+    app, _, _ = make(tmp_path, monitor=Monitor(gauges=gauges))
+    st, text = call(app, "GET", "/metrics")
+    assert "siem_with_llm_llm_up 0" in text and "siem_with_llm_worker_last_pass_seconds 1.5" in text

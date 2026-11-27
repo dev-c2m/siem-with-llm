@@ -353,3 +353,15 @@ def test_scoped_event_id_matches_id_and_manager(indexer):
     assert s.process_due() == 1
     assert indexer.requests[0]["json"]["query"] == {"bool": {"filter": [
         {"term": {"id": "1793610025.112971"}}, {"term": {"manager.name": "node-2"}}]}}
+
+
+def test_problem_is_set_while_the_indexer_fails(indexer, clock):
+    indexer.status = [503]
+    s = sink(indexer, clock=clock)
+    assert s.problem() is None
+    s.write(REC)
+    s.process_due()
+    assert s.problem() == "wazuh_indexer output failing"
+    clock.advance(3)
+    s.process_due()
+    assert s.problem() is None

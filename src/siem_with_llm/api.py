@@ -80,7 +80,7 @@ class ServiceApp:
     def __init__(self, store: Store, mappings: dict[str, Mapping], modes: RuleModes, counters: Counters,
                  api_key: str | None, max_body_bytes: int = 1_000_000, max_queue: int = 10000,
                  now: Callable[[], datetime] = _utcnow,
-                 verdict_labels: dict[str, str] = DEFAULT_VERDICT_LABELS):
+                 verdict_labels: dict[str, str] = DEFAULT_VERDICT_LABELS, monitor=None):
         self.store = store
         self.mappings = mappings
         self.modes = modes
@@ -90,6 +90,7 @@ class ServiceApp:
         self.max_queue = max_queue
         self.now = now
         self.verdict_labels = verdict_labels
+        self.monitor = monitor  # problems() -> list[str], gauges() -> dict; see service.ServiceMonitor
 
     def access(self, headers: MappingABC[str, str]) -> str:
         """Returns "ok", "unauthorized" (missing or wrong key) or "forbidden" (browser request to a keyless service)."""
@@ -123,7 +124,7 @@ class ServiceApp:
         if parts == ["healthz"]:
             if method != "GET":
                 return _json(405, {"error": "method not allowed"})
-            return _json(200, {"status": "ok", "pending": self.store.pending_count()})
+            return self._health()
 
         denied = _denied(self.access(headers))
         if denied:
@@ -143,8 +144,21 @@ class ServiceApp:
         if parts == ["metrics"]:
             if method != "GET":
                 return _json(405, {"error": "method not allowed"})
-            return 200, PROM, render_prometheus(self.counters, self.store.pending_count()).encode("utf-8")
+            gauges = self.monitor.gauges() if self.monitor else None
+            return 200, PROM, render_prometheus(self.counters, self.store.pending_count(), gauges).encode("utf-8")
         return _json(404, {"error": "not found"})
+
+    def _health(self) -> Response:
+        """Anyone may call this, so problems are short fixed phrases: no addresses or error text."""
+        try:
+            problems = self.monitor.problems() if self.monitor else []
+            pending = self.store.pending_count()
+        except Exception:  # noqa: BLE001 - a broken check is itself a problem
+            log.exception("health check failed")
+            return _json(503, {"status": "degraded", "problems": ["health check failed"]})
+        if problems:
+            return _json(503, {"status": "degraded", "problems": problems, "pending": pending})
+        return _json(200, {"status": "ok", "pending": pending})
 
     def _events(self, source: str, body: bytes) -> Response:
         mapping = self.mappings.get(source)
