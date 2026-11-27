@@ -19,6 +19,7 @@ from .models import Alert
 INT_FIELDS = frozenset({"level", "status", "resp_bytes", "baseline_bytes"})
 _SPECIAL = frozenset({"event_id", "source_siem", "untrusted_fields", "raw"})
 MAPPABLE_FIELDS = frozenset(f.name for f in dc_fields(Alert)) - _SPECIAL
+SCOPE_SEP = "@"  # event_id = <id>@<scope>; the id comes first so a lookup by the bare id is a prefix search
 
 
 class MappingError(ValueError):
@@ -37,6 +38,8 @@ class Mapping:
     event_id: str | Sequence[str]
     fields: dict[str, str | Sequence[str]]
     untrusted: tuple[str, ...]
+    # Where the id is only unique within one sender, e.g. one Wazuh manager of a cluster.
+    event_id_scope: Paths | None = None
 
 
 def _paths(spec: str | Sequence[str]) -> Paths:
@@ -72,10 +75,12 @@ def load_mapping(path: Path) -> Mapping:
     unknown = set(untrusted) - MAPPABLE_FIELDS
     if unknown:
         raise MappingError(f"unknown fields in 'untrusted': {', '.join(sorted(unknown))}")
+    scope = data.get("event_id_scope")
     return Mapping(name=str(data["name"]), source_siem=str(data["source_siem"]),
                    event_id=_load_paths("event_id", data["event_id"], path),
                    fields={str(k): _load_paths(f"fields.{k}", v, path) for k, v in fields.items()},
-                   untrusted=untrusted)
+                   untrusted=untrusted,
+                   event_id_scope=None if scope is None else _load_paths("event_id_scope", scope, path))
 
 
 def _get(raw: dict, path: str) -> Any:
@@ -134,6 +139,10 @@ def normalize(raw: dict, mapping: Mapping) -> Alert:
     event_id = _first(raw, mapping.event_id)
     if event_id is None:
         raise MappingError(f"no event_id (path '{', '.join(_paths(mapping.event_id))}')")
+    if mapping.event_id_scope:
+        scope = _first(raw, mapping.event_id_scope)
+        if scope is not None and str(scope):
+            event_id = f"{event_id}{SCOPE_SEP}{scope}"
     values: dict[str, Any] = {}
     for name, path in mapping.fields.items():
         v = _first(raw, path)

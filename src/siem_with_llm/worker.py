@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 from .engine import Judge
 from .feedback import demote_if_missed_tp
-from .mapping import Mapping, normalize
+from .mapping import SCOPE_SEP, Mapping, normalize
 from .metrics import Counters
 from .models import DEFAULT_VERDICT_LABELS, Alert
 from .modes import RuleModes
@@ -68,13 +68,24 @@ class Worker:
         in_flight.discard(q.row_id)
         # Feedback may have arrived before the judgment; check for a missed true positive now.
         try:
-            label = self.store.feedback_label(rec.source, rec.event_id)
+            label = self.store.feedback_label(rec.source, rec.event_id) or self._early_bare_label(rec)
             if label:
                 demote_if_missed_tp(self.modes, rec.source, rec.rule_id, rec.event_id, rec.verdict, label,
                                     self.now())
         except Exception:  # noqa: BLE001 - the judgment is saved and must still be emitted
             log.exception("auto-demote check failed: source=%s rule_id=%s event_id=%s",
                           rec.source, rec.rule_id, rec.event_id)
+
+    def _early_bare_label(self, rec: JudgmentRecord) -> str | None:
+        """Feedback that came before the judgment under the bare id (without @scope) moves to the full id."""
+        mapping = self.mappings.get(rec.source)
+        if not (mapping and mapping.event_id_scope and SCOPE_SEP in rec.event_id):
+            return None
+        bare = rec.event_id.partition(SCOPE_SEP)[0]
+        label = self.store.feedback_label(rec.source, bare)
+        if label:
+            self.store.rekey_feedback(rec.source, bare, rec.event_id)
+        return label
 
     def _alert_time(self, q: QueuedEvent) -> datetime | None:
         mapping = self.mappings.get(q.source)

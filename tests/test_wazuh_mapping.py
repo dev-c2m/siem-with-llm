@@ -64,3 +64,9 @@ def test_fixtures_use_documentation_ips():
     for p in FIXTURES.glob("*.json"):
         for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", p.read_text(encoding="utf-8")):
             assert any(ipaddress.ip_address(ip) in n for n in DOC_NETS), (p.name, ip)
+
+
+def test_wazuh_event_id_names_the_manager():
+    # Alert ids are only unique within one manager; a cluster has several.
+    raw = fixture("accesslog.json")
+    assert normalize(raw, load_mapping(WAZUH)).event_id == f"{raw['id']}@{raw['manager']['name']}"

@@ -77,3 +77,18 @@ def test_missing_event_id_or_rule_id_raises():
         normalize({"rule_id": "1"}, m)
     with pytest.raises(MappingError, match="rule_id"):
         normalize({"id": "a3"}, m)
+
+
+def test_event_id_scope_is_appended_when_present():
+    m = Mapping(name="t", source_siem="wazuh", event_id="id", fields={"rule_id": "rule.id"}, untrusted=(),
+                event_id_scope=("manager.name",))
+    assert normalize({"id": "e1", "rule": {"id": "1"}, "manager": {"name": "node-2"}}, m).event_id == "e1@node-2"
+    assert normalize({"id": "e1", "rule": {"id": "1"}}, m).event_id == "e1"
+
+
+def test_event_id_scope_paths_are_checked(tmp_path):
+    p = tmp_path / "m.yaml"
+    p.write_text("name: t\nsource_siem: x\nevent_id: id\nevent_id_scope: ['']\nfields: {rule_id: r}\n",
+                 encoding="utf-8")
+    with pytest.raises(MappingError, match="event_id_scope"):
+        load_mapping(p)

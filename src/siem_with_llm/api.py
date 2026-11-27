@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 from .config import LOOPBACK_HOSTS
-from .feedback import record_feedback
+from .feedback import AmbiguousEventId, record_feedback, resolve_event_id
 from .mapping import Mapping, normalize
 from .metrics import Counters, render_prometheus
 from .models import DEFAULT_VERDICT_LABELS, LABELS
@@ -195,6 +195,10 @@ class ServiceApp:
                 return _json(400, {"error": f"label must be one of: {', '.join(LABELS)}", "index": i})
             if analyst is not None and not isinstance(analyst, str):
                 return _json(400, {"error": "analyst must be a string", "index": i})
+            try:
+                event_id = resolve_event_id(self.store, source, event_id)
+            except AmbiguousEventId as e:
+                return _json(400, {"error": str(e), "index": i})
             checked.append((source, event_id, label, analyst))
 
         now = self.now()

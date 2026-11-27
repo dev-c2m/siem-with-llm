@@ -322,6 +322,16 @@ class Store:
         rows = self._query("SELECT label FROM feedback WHERE source = ? AND event_id = ?", (source, event_id))
         return rows[0]["label"] if rows else None
 
+    def scoped_event_ids(self, source: str, bare_id: str) -> list[str]:
+        """Judged event ids of the form <bare_id>@<scope> (a range on the primary key, not a scan)."""
+        rows = self._query("SELECT event_id FROM judgments WHERE source = ? AND event_id >= ? AND event_id < ? "
+                           "ORDER BY event_id", (source, bare_id + "@", bare_id + "A"))  # "A" follows "@"
+        return [r["event_id"] for r in rows]
+
+    def rekey_feedback(self, source: str, old_id: str, new_id: str) -> None:
+        self._tx(lambda db: db.execute("UPDATE OR IGNORE feedback SET event_id = ? WHERE source = ? AND event_id = ?",
+                                       (new_id, source, old_id)))
+
     def feedback_count(self) -> int:
         return self._query("SELECT COUNT(*) FROM feedback")[0][0]
 
