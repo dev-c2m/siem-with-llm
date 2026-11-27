@@ -139,3 +139,11 @@ def test_skipped_questions_for_blocked_alerts():
 def test_thresholds_must_be_probabilities(field):
     with pytest.raises(ValueError, match=field):
         PolicyConfig(**{field: 1.5})
+
+
+def test_http_403_counts_as_blocked_by_default():
+    # Wazuh has no device action field; a WAF block shows up only as status 403.
+    from siem_with_llm.policy import is_blocked
+    cfg = PolicyConfig()
+    assert is_blocked(Alert(event_id="e", source_siem="wazuh", rule_id="1", device_action="403"), cfg)
+    assert not is_blocked(Alert(event_id="e", source_siem="wazuh", rule_id="1", device_action="200"), cfg)

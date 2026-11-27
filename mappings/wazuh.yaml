@@ -17,8 +17,8 @@ fields:
   user_agent: data.transaction.request.headers.User-Agent
   status: [data.id, data.transaction.response.http_code]
   resp_bytes: data.transaction.response.headers.Content-Length
-  # Wazuh has no device action field; a ModSecurity block shows up as status 403.
-  # Add "403" to policy.blocked_actions to treat it as blocked.
+  # Wazuh has no device action field; a ModSecurity block shows up as status 403,
+  # which policy.blocked_actions counts as blocked by default.
   device_action: [data.id, data.transaction.response.http_code]
   log: full_log
 # Custom rules can put the request URI into rule.description, so it is attacker-controlled too.

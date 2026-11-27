@@ -25,10 +25,9 @@ policy:
   min_coverage: 0.5
   auto_close_min_confidence: 0.95  # minimum confidence to auto-close in auto_close mode (fp only)
   review_sample_rate: 0.02         # share of auto-close candidates sent back to a human
-  blocked_actions: [blocked, deny, drop]   # a blocked attack counts as failed; its "failed" question is not asked
-  # All thresholds and rates above are between 0 and 1.
+  blocked_actions: [blocked, deny, drop, "403"]   # a blocked attack counts as failed; its "failed" question is not asked
   # Wazuh has no device action field: a request ModSecurity blocked shows up as status 403.
-  # If ModSecurity runs in blocking mode, add "403" here so those alerts count as blocked.
+  # All thresholds and rates above are between 0 and 1.
 
 # ---- Service (siem-with-llm serve) ----
 service:
