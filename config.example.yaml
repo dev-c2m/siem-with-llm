@@ -65,8 +65,9 @@ outputs:                   # where judgments are sent
   #   sources: [wazuh]       # sources written here; default: sources with a Wazuh mapping
 
 promotion:                 # criteria for auto_close, from per-rule feedback
-  min_samples: 500
-  min_fp_precision: 0.99
+  min_samples: 500           # labeled judgments of the rule
+  min_fp_judgments: 30       # fp verdicts with feedback
+  min_fp_precision: 0.99     # compared by its 95% lower bound: 0.99 needs about 380 correct fp in a row
   max_missed_tp: 0
 
 pinned_observe: []         # rules that always stay in observe, e.g. ["generic:100200"]

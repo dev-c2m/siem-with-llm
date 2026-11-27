@@ -19,7 +19,8 @@ def write_cfg(tmp_path, llm_url, host="127.0.0.1"):
             f"sources: {{generic: '{(ROOT / 'mappings' / 'generic.yaml').as_posix()}'}}\n"
             f"service: {{host: '{host}', port: 0, db_path: s.db}}\n"
             "outputs: [{type: jsonl, path: out/j.jsonl}]\n"
-            "promotion: {min_samples: 2}\n")
+            # two correct fp judgments have a Wilson lower bound of 0.34
+            "promotion: {min_samples: 2, min_fp_judgments: 2, min_fp_precision: 0.3}\n")
     p = tmp_path / "cfg.yaml"
     p.write_text(text, encoding="utf-8")
     return p

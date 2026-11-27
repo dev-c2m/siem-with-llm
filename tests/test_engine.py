@@ -1,3 +1,4 @@
+import dataclasses
 import re
 import threading
 import time
@@ -144,3 +145,24 @@ def test_few_alerts_still_ask_their_questions_in_parallel():
 
     Judge(PACK, FakeBackend(slow), Enricher([]), PolicyConfig(), concurrency=4).judge(alerts(1))
     assert peak == 4
+
+
+def test_version_names_model_and_pack_and_changes_with_config():
+    def judge(model="m1", policy=PolicyConfig(), pack=PACK):
+        return Judge(pack, FakeBackend(by_question(0.9, 0.0, 0.0), model_name=model), Enricher([]), policy)
+
+    base = judge()
+    model, pack, digest = base.version.split("|")
+    assert model == "m1" and pack == f"{PACK.name}@{PACK.version}" and digest == base.config_digest
+    assert judge().version == base.version
+    assert judge(model="m2").config_digest == base.config_digest and judge(model="m2").version != base.version
+    assert judge(policy=PolicyConfig(t_attack=0.6)).config_digest != base.config_digest
+    changed = dataclasses.replace(PACK, system_prompt=PACK.system_prompt + " Be brief.")
+    assert judge(pack=changed).config_digest != base.config_digest
+
+
+def test_settings_that_do_not_change_verdicts_keep_the_digest():
+    def digest(policy):
+        return Judge(PACK, FakeBackend(by_question(0.9, 0.0, 0.0)), Enricher([]), policy).config_digest
+
+    assert digest(PolicyConfig(review_sample_rate=0.5, auto_close_min_confidence=0.99)) == digest(PolicyConfig())

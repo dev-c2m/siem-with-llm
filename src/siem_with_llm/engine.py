@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+import hashlib
+import json
 import random
 import time
 from collections.abc import Callable, Sequence
@@ -11,8 +15,10 @@ from .backends.base import LLMBackend
 from .enrich import Enricher
 from .models import Alert, Judgment, ProbeResult
 from .policy import PolicyConfig, decide, skipped_questions
-from .prompt import build_messages, render_alert
+from .prompt import RENDER_VERSION, build_messages, render_alert
 from .questions import Question, QuestionPack
+
+_ACTION_ONLY_SETTINGS = frozenset({"auto_close_min_confidence", "review_sample_rate"})
 
 
 class Judge:
@@ -26,6 +32,22 @@ class Judge:
         self.policy = policy
         self.concurrency = concurrency
         self.rng = rng or random.Random()
+
+    @functools.cached_property
+    def config_digest(self) -> str:
+        """Short hash of everything besides the model that changes verdicts: pack, prompt layout, policy.
+
+        The auto-close threshold and review sample rate are left out: they change actions, not verdicts.
+        """
+        policy = {k: v for k, v in dataclasses.asdict(self.policy).items() if k not in _ACTION_ONLY_SETTINGS}
+        blob = json.dumps({"pack": dataclasses.asdict(self.pack), "render": RENDER_VERSION, "policy": policy},
+                          sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+
+    @property
+    def version(self) -> str:
+        """model|pack@version|config_digest, saved with each judgment."""
+        return f"{self.backend.model_name}|{self.pack.name}@{self.pack.version}|{self.config_digest}"
 
     def _probe(self, messages: list[dict]) -> tuple[ProbeResult, float, float]:
         start = time.perf_counter()

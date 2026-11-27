@@ -23,6 +23,7 @@ from .store import JudgmentRecord, QueuedEvent, Store
 
 log = logging.getLogger(__name__)
 
+UNKNOWN_MODEL = "unknown"  # what the backend reports when the LLM server did not say its model name
 STALE_SWEEP = 1000  # stale events marked unjudged per pass; cheap because no LLM call
 PRUNE_EVERY_S = 86400
 
@@ -50,6 +51,7 @@ class Worker:
         self.retention_days = retention_days
         self.monotonic = monotonic
         self._next_prune: float | None = None  # None: prune on the first pass
+        self._checked_version: str | None = None
 
     def _emit(self, rec: JudgmentRecord) -> None:
         out = output_record(rec, self.verdict_labels)
@@ -84,7 +86,7 @@ class Worker:
     def _unjudged(self, q: QueuedEvent, now: datetime, in_flight: set[int]) -> None:
         rec = JudgmentRecord(q.source, q.event_id, q.rule_id, "unjudged", 0.0, "none", 0,
                              self.modes.mode_for(q.source, q.rule_id), {}, self.judge.backend.model_name,
-                             0.0, now, self._alert_time(q))
+                             0.0, now, self._alert_time(q), self.judge.version)
         self._save(rec, q, in_flight)
         self.counters.add("unjudged")
         self._emit(rec)
@@ -121,7 +123,34 @@ class Worker:
             raise
         return len(stale) + len(batch)
 
+    def _check_judge(self, now: datetime) -> None:
+        """Auto-closing needs feedback on the judge that makes the verdicts: a new model, question pack or
+        policy puts every auto_close rule back in observe. An unknown model name only skips the model check,
+        so an LLM server that is down at start does not demote anything."""
+        version = self.judge.version
+        if version == self._checked_version:
+            return
+        model, config = self.judge.backend.model_name, self.judge.config_digest
+        old_model, old_config = self.store.get_meta("judge_model"), self.store.get_meta("judge_config")
+        if old_config is None:
+            changed = self.store.has_judgments()  # a database from before judge versions
+        else:
+            changed = old_config != config or (model != UNKNOWN_MODEL and old_model not in (None, model))
+        if changed:
+            detail = {"reason": "judge changed", "model": [old_model, model], "config": [old_config, config]}
+            demoted = self.modes.demote_auto_close(now, detail)
+            if demoted:
+                log.warning("the judge changed (model %s -> %s, config %s -> %s); %d auto_close rules are back "
+                            "in observe until they have feedback on the new judge",
+                            old_model, model, old_config, config, len(demoted))
+        if model != UNKNOWN_MODEL:
+            self.store.set_meta("judge_model", model)
+        self.store.set_meta("judge_config", config)
+        self._checked_version = version
+
     def _judge_batch(self, batch: list[QueuedEvent], now: datetime, in_flight: set[int]) -> None:
+        if batch:
+            self._check_judge(now)
         todo: list[tuple[QueuedEvent, Alert, str]] = []
         for q in batch:
             mapping = self.mappings.get(q.source)
@@ -139,6 +168,7 @@ class Worker:
         if not todo:
             return
 
+        version = self.judge.version
         mode_of = {id(alert): mode for _, alert, mode in todo}
         judgments = self.judge.judge([alert for _, alert, _ in todo], mode_for=lambda a: mode_of[id(a)])
         judged_at = self.now()
@@ -148,7 +178,8 @@ class Worker:
                 source=q.source, event_id=q.event_id, rule_id=alert.rule_id, verdict=d.verdict,
                 confidence=d.confidence, ai_action=d.ai_action, risk_score=d.risk_score, mode=mode,
                 probs={k: p.p_yes for k, p in j.probes.items()}, model=j.model,
-                latency_ms=j.latency_ms, judged_at=judged_at, alert_time=alert.timestamp)
+                latency_ms=j.latency_ms, judged_at=judged_at, alert_time=alert.timestamp,
+                judge_version=version)
             self._save(rec, q, in_flight)
             self.counters.add_judged(d.verdict, j.latency_ms)
             self._emit(rec)

@@ -127,7 +127,7 @@ def _user_version(path) -> int:
 
 def test_new_db_gets_schema_version(tmp_path):
     Store(tmp_path / "s.db").close()
-    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 1
+    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 2
 
 
 def test_unversioned_db_is_adopted(tmp_path):
@@ -143,7 +143,7 @@ def test_unversioned_db_is_adopted(tmp_path):
     s.save_judgment(dataclasses.replace(rec("e2"), alert_time=T0))
     assert s.get_judgment("generic", "e2").alert_time == T0
     s.close()
-    assert _user_version(db) == 1
+    assert _user_version(db) == 2
     Store(db).close()  # opening again is a no-op
 
 
@@ -224,3 +224,53 @@ def test_judged_event_is_not_queued_again_after_its_event_is_pruned(tmp_path):
     s.prune(T0 - timedelta(days=30))
     assert s.enqueue("generic", "e1", "1", {"id": "e1"}, T0) is False
     assert s.pending_count() == 0
+
+
+def test_judge_version_round_trips_and_old_rows_have_none(tmp_path):
+    s = Store(tmp_path / "s.db")
+    s.save_judgment(dataclasses.replace(rec("e1"), judge_version="m|web@3|abc"))
+    s.save_judgment(rec("e2"))
+    assert s.get_judgment("generic", "e1").judge_version == "m|web@3|abc"
+    assert s.get_judgment("generic", "e2").judge_version is None
+
+
+def test_v1_db_gains_judge_version(tmp_path):
+    db = tmp_path / "s.db"
+    con = sqlite3.connect(db)
+    con.executescript(V0_SCHEMA)
+    con.execute("ALTER TABLE judgments ADD COLUMN alert_time TEXT")
+    con.execute("INSERT INTO judgments VALUES ('generic','e1','1','fp',0.9,'none',10,'observe','{}','m',1.0,"
+                "'2026-11-18T00:00:00+00:00',NULL)")
+    con.execute("PRAGMA user_version = 1")
+    con.commit()
+    con.close()
+    s = Store(db)
+    assert s.get_judgment("generic", "e1").judge_version is None
+    s.close()
+    assert _user_version(db) == 2
+
+
+def test_latest_judge_version_and_pairs_of_one_version(tmp_path):
+    s = Store(tmp_path / "s.db")
+    assert s.latest_judge_version("generic", "1") is None
+    for eid, v in (("e1", "old"), ("e2", "old"), ("e3", "new")):
+        s.save_judgment(dataclasses.replace(rec(eid), judge_version=v))
+        s.upsert_feedback("generic", eid, "fp", None, T0)
+    assert s.latest_judge_version("generic", "1") == "new"
+    assert len(s.labeled_pairs("generic", "1")) == 3
+    assert len(s.labeled_pairs("generic", "1", judge_version="old")) == 2
+    assert len(s.labeled_pairs("generic", "1", judge_version="new")) == 1
+
+
+def test_meta_and_rules_in_mode(tmp_path):
+    s = Store(tmp_path / "s.db")
+    assert s.get_meta("judge_config") is None
+    s.set_meta("judge_config", "abc")
+    s.set_meta("judge_config", "def")
+    assert s.get_meta("judge_config") == "def"
+    s.set_mode_row("generic", "1", "auto_close", T0)
+    s.set_mode_row("generic", "2", "observe", T0)
+    assert s.rules_in_mode("auto_close") == [("generic", "1")]
+    assert s.has_judgments() is False
+    s.save_judgment(rec("e1"))
+    assert s.has_judgments() is True
