@@ -25,7 +25,8 @@ class PolicyConfig:
     min_coverage: float = 0.5  # below this P(Yes)+P(No) the answer is unusable
     auto_close_min_confidence: float = 0.95
     review_sample_rate: float = 0.02  # share of auto-close candidates sent back to a human
-    blocked_actions: tuple[str, ...] = ("blocked", "deny", "drop")
+    # "403": Wazuh has no device action field, so a WAF block shows up only as that status.
+    blocked_actions: tuple[str, ...] = ("blocked", "deny", "drop", "403")
 
     def __post_init__(self) -> None:
         for f in fields(self):
