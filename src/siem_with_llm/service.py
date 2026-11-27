@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import random
 import threading
 import time
@@ -123,6 +124,44 @@ class ServiceMonitor:
         return g
 
 
+class ServiceLockError(OSError):
+    """Another service already uses this database."""
+
+
+class DbLock:
+    """An OS lock on <db>.lock held while the service runs. Two services on one queue would judge and send
+    every alert twice. The OS drops the lock when the process dies, so a crash leaves nothing to clean up.
+    CLI commands do not take it: they may run next to the service."""
+
+    def __init__(self, db_path: str | Path):
+        self.path = Path(f"{db_path}.lock")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._f = open(self.path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self._f.seek(0)
+                msvcrt.locking(self._f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            self._f.close()
+            raise ServiceLockError(f"another siem-with-llm service is using {db_path} (lock: {self.path})") from e
+
+    def release(self) -> None:
+        if self._f.closed:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self._f.seek(0)
+                msvcrt.locking(self._f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass  # closing the file drops the lock anyway
+        self._f.close()
+
+
 def open_store(svc: ServiceConfig) -> Store:
     Path(svc.db_path).parent.mkdir(parents=True, exist_ok=True)
     return Store(svc.db_path)
@@ -136,13 +175,19 @@ class Service:
         check_bind_security(svc, env)  # before opening anything else
         self.cfg = cfg
         mappings = {name: load_mapping(path) for name, path in cfg.sources.items()}
-        judge = build_judge(cfg, env=env)
-        sinks = build_sinks(with_indexer_sources(cfg.outputs, mappings), env)
+        self._lock = DbLock(svc.db_path)
+        try:
+            judge = build_judge(cfg, env=env)
+            sinks = build_sinks(with_indexer_sources(cfg.outputs, mappings), env)
+        except Exception:
+            self._lock.release()
+            raise
         try:
             self.store = open_store(svc)
         except Exception:
             for s in sinks:
                 s.close()
+            self._lock.release()
             raise
         self.modes = RuleModes(self.store, cfg.promotion, cfg.pinned_observe)
         self.counters = Counters()
@@ -202,5 +247,7 @@ class Service:
                 log.warning("failed to close output: %s", sink.name)
         if worker_done:
             self.store.close()
+            self._lock.release()
         else:
+            # Keep the lock too: the worker may still write, and a new service must not start next to it.
             log.warning("worker did not stop within %.1fs; leaving the store open", timeout_s)

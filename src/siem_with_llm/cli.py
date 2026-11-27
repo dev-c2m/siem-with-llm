@@ -13,6 +13,7 @@ import argparse
 import getpass
 import json
 import logging
+import signal
 import sqlite3
 import sys
 import time
@@ -173,9 +174,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _stop_on_signal(signum, frame):
+    raise KeyboardInterrupt
+
+
+def install_stop_signals() -> None:
+    """SIGTERM (docker stop, systemctl stop) shuts down like Ctrl+C instead of killing mid-batch."""
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _stop_on_signal)
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     svc = Service(load_config(Path(args.config)))
+    install_stop_signals()
     svc.start()
     host, port = svc.address
     print(f"Listening on http://{host}:{port}", flush=True)
