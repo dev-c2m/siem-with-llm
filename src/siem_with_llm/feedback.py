@@ -8,9 +8,25 @@ from datetime import datetime
 from pathlib import Path
 
 from .evaluate import is_missed_tp
+from .mapping import SCOPE_SEP
 from .models import LABELS
 from .modes import RuleModes
 from .store import Store
+
+
+class AmbiguousEventId(ValueError):
+    """A bare id that several scoped judgments share, e.g. one alert id from two Wazuh managers."""
+
+
+def resolve_event_id(store: Store, source: str, event_id: str) -> str:
+    """The judged event_id a label is for. An analyst may copy only the alert id (without @manager)."""
+    if SCOPE_SEP in event_id or store.get_judgment(source, event_id):
+        return event_id
+    found = store.scoped_event_ids(source, event_id)
+    if len(found) > 1:
+        raise AmbiguousEventId(f"event_id {event_id!r} matches several alerts ({', '.join(found[:5])}); "
+                               "give the full event_id")
+    return found[0] if found else event_id  # not judged yet: kept as given and linked when it is
 
 
 @dataclass(frozen=True)
@@ -41,6 +57,7 @@ def record_feedback(store: Store, modes: RuleModes, source: str, event_id: str, 
                     analyst: str | None, now: datetime) -> FeedbackResult:
     if label not in LABELS:
         raise ValueError(f"unknown label: {label!r} (expected one of: {', '.join(LABELS)})")
+    event_id = resolve_event_id(store, source, event_id)
     store.upsert_feedback(source, event_id, label, analyst, now)
     j = store.get_judgment(source, event_id)
     if j is None:
@@ -71,6 +88,10 @@ def import_feedback_csv(path: Path, store: Store, modes: RuleModes, now: datetim
                 raise ValueError(f"{path} line {n}: empty event_id")
             if label not in LABELS:
                 raise ValueError(f"{path} line {n}: unknown label {label!r} (expected one of: {', '.join(LABELS)})")
+            try:
+                event_id = resolve_event_id(store, source, event_id)
+            except AmbiguousEventId as e:
+                raise ValueError(f"{path} line {n}: {e}") from e
             rows.append((source, event_id, label, analyst))
 
     matched = missed = demoted = 0

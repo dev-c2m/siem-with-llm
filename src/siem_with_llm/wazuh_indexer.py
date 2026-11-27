@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlsplit
 
+from .mapping import SCOPE_SEP
 from .outputs import ai_fields
 
 log = logging.getLogger(__name__)
@@ -62,6 +63,14 @@ def _error_reason(exc: urllib.error.HTTPError) -> str:
     if not isinstance(cause, dict):
         return ""
     return f"{cause.get('type', '')}: {str(cause.get('reason', ''))[:200]}"
+
+
+def _alert_query(event_id: str) -> dict:
+    """The Wazuh mapping keys alerts by "<id>@<manager name>"; ids from before that are the bare alert id."""
+    alert_id, sep, manager = event_id.partition(SCOPE_SEP)
+    if not sep:
+        return {"term": {"id": event_id}}
+    return {"bool": {"filter": [{"term": {"id": alert_id}}, {"term": {"manager.name": manager}}]}}
 
 
 def target_indices(pattern: str, alert_time: str | None) -> str:
@@ -235,7 +244,7 @@ class WazuhIndexerSink:
     def _send(self, record: dict, age_s: float = 0.0) -> None:
         eid = str(record["event_id"])
         if self.write_to_alert:
-            body = {"query": {"term": {"id": eid}},
+            body = {"query": _alert_query(eid),
                     "script": {"lang": "painless", "source": _UPDATE_SCRIPT, "params": {"ai": ai_fields(record)}}}
             day = target_indices(self.index_pattern, record.get("alert_time")) if self._narrow else self.index_pattern
             if self._update_by_query(day, body):

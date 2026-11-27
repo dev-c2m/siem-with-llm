@@ -9,7 +9,7 @@ import pytest
 from siem_with_llm.backends.fake import FakeBackend
 from siem_with_llm.engine import Judge
 from siem_with_llm.enrich import Enricher
-from siem_with_llm.mapping import load_mapping
+from siem_with_llm.mapping import Mapping, load_mapping
 from siem_with_llm.metrics import Counters, render_prometheus
 from siem_with_llm.modes import PromotionConfig, RuleModes
 from siem_with_llm.policy import PolicyConfig
@@ -353,3 +353,19 @@ def test_db_from_before_judge_versions_demotes_auto_close(tmp_path):
     put(store, "e1")
     w.process_once()
     assert modes.mode_for("generic", "31103") == "observe"
+
+
+def test_bare_feedback_sent_before_the_judgment_is_linked(tmp_path):
+    scoped = Mapping(name="w", source_siem="wazuh", event_id="id", fields={"rule_id": "rule_id"}, untrusted=(),
+                     event_id_scope=("manager",))
+    store = Store(tmp_path / "s.db")
+    modes = RuleModes(store, PromotionConfig())
+    judge = Judge(load_pack(ROOT / "question_packs" / "web.yaml"), FakeBackend(by_question(0.0, 0.0, 0.99)),
+                  Enricher([]), PolicyConfig())
+    w = Worker(store, judge, {"w": scoped}, modes, [], Counters(), now=lambda: NOW)
+    modes.set_mode("w", "31103", "auto_close", "analyst1", NOW, force=True, reason="pilot")
+    store.upsert_feedback("w", "e1", "tp_failed", "analyst1", NOW)
+    store.enqueue("w", "e1@node-1", "31103", {"id": "e1", "rule_id": "31103", "manager": "node-1"}, NOW)
+    w.process_once()
+    assert store.feedback_label("w", "e1@node-1") == "tp_failed" and store.feedback_label("w", "e1") is None
+    assert modes.mode_for("w", "31103") == "observe"  # the fp verdict was a missed true positive

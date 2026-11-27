@@ -345,3 +345,11 @@ def test_late_alert_in_its_day_index_keeps_narrowing(indexer, clock):
     s.write(dict(REC, event_id="2", alert_time="2026-11-17T15:30:00Z"))
     s.process_due()
     assert indexer.requests[-1]["path"].startswith("/wazuh-alerts-4.x-2026.11.17,")
+
+
+def test_scoped_event_id_matches_id_and_manager(indexer):
+    s = sink(indexer)
+    s.write(dict(REC, event_id="1793610025.112971@node-2"))
+    assert s.process_due() == 1
+    assert indexer.requests[0]["json"]["query"] == {"bool": {"filter": [
+        {"term": {"id": "1793610025.112971"}}, {"term": {"manager.name": "node-2"}}]}}

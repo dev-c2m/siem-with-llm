@@ -186,3 +186,14 @@ def test_keyless_forbidden_over_a_socket_before_the_body(tmp_path):
         srv.shutdown()
         srv.server_close()
     assert app.store.pending_count() == 0
+
+
+def test_ambiguous_feedback_is_400_and_saves_nothing(tmp_path):
+    app, s, _ = make(tmp_path)
+    for node in ("node-1", "node-2"):
+        s.save_judgment(JudgmentRecord("generic", f"1794.5@{node}", "1", "fp", 0.99, "none", 0, "observe", {},
+                                       "fake", 1.0, T0))
+    st, out = call(app, "POST", "/v1/feedback", [{"source": "generic", "event_id": "1794.5@node-1", "label": "fp"},
+                                                 {"source": "generic", "event_id": "1794.5", "label": "fp"}])
+    assert st == 400 and out["index"] == 1 and "1794.5@node-2" in out["error"]
+    assert s.feedback_count() == 0

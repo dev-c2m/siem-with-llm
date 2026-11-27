@@ -4,6 +4,9 @@
 name: wazuh
 source_siem: wazuh
 event_id: id
+# Alert ids are unique only within one manager; in a cluster the judgment is keyed by id@manager.
+# Feedback may still use the bare id while only one manager has it.
+event_id_scope: manager.name
 fields:
   rule_id: rule.id
   level: rule.level

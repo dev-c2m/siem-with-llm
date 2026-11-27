@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from siem_with_llm.feedback import ImportSummary, import_feedback_csv, record_feedback
+from siem_with_llm.feedback import AmbiguousEventId, ImportSummary, import_feedback_csv, record_feedback
 from siem_with_llm.modes import PromotionConfig, RuleModes
 from siem_with_llm.store import JudgmentRecord, Store
 
@@ -53,3 +53,33 @@ def test_csv_import_is_atomic(tmp_path):
     assert import_feedback_csv(good, s, m, T0, default_source="generic") == ImportSummary(n=2, matched=1, missed_tp=0, demoted=0)
     with pytest.raises(ValueError, match="source"):
         import_feedback_csv(good, s, m, T0)
+
+
+def test_bare_id_finds_the_one_scoped_judgment(tmp_path):
+    s, m = setup(tmp_path)
+    judged(s, "1794.5@node-1", "fp")
+    r = record_feedback(s, m, "generic", "1794.5", "fp", None, T0)
+    assert r.matched and s.feedback_label("generic", "1794.5@node-1") == "fp"
+    assert s.feedback_label("generic", "1794.5") is None
+
+
+def test_bare_id_of_two_managers_is_refused(tmp_path):
+    s, m = setup(tmp_path)
+    judged(s, "1794.5@node-1", "fp")
+    judged(s, "1794.5@node-2", "fp")
+    with pytest.raises(AmbiguousEventId, match="1794.5@node-1, 1794.5@node-2"):
+        record_feedback(s, m, "generic", "1794.5", "fp", None, T0)
+    assert s.feedback_count() == 0
+    assert record_feedback(s, m, "generic", "1794.5@node-2", "fp", None, T0).matched
+
+
+def test_csv_with_an_ambiguous_id_saves_nothing(tmp_path):
+    s, m = setup(tmp_path)
+    judged(s, "e9", "fp")
+    judged(s, "1794.5@node-1", "fp")
+    judged(s, "1794.5@node-2", "fp")
+    p = tmp_path / "fb.csv"
+    p.write_text("event_id,label\ne9,fp\n1794.5,fp\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="line 3"):
+        import_feedback_csv(p, s, m, T0, default_source="generic")
+    assert s.feedback_count() == 0
