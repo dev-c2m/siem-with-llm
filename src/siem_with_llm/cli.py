@@ -200,13 +200,13 @@ def cmd_modes_list(args: argparse.Namespace) -> int:
     store, modes = _rule_modes(cfg)
     try:
         rules = sorted(set(store.list_rules()) | set(cfg.pinned_observe))
-        print("source  rule_id  mode  labeled  agreement(3-class)  fp_precision  missed_tp  auto_close_ok")
+        print("source  rule_id  mode  labeled  agreement(3-class)  fp_precision(lower)  missed_tp  auto_close_ok")
         for source, rule_id in rules:
             st = modes.stats(source, rule_id)
             pinned = " (pinned)" if (source, rule_id) in cfg.pinned_observe else ""
             ok = "yes" if st.eligible_auto_close else "no (" + ", ".join(st.reasons) + ")"
             print(f"{source}  {rule_id}  {st.mode}{pinned}  {st.n_labeled}  {_fmt(st.agreement_3class)}  "
-                  f"{_fmt(st.fp_precision)}  {st.missed_tp}  {ok}")
+                  f"{_fmt(st.fp_precision)}({_fmt(st.fp_precision_low)})  {st.missed_tp}  {ok}")
     finally:
         store.close()
     return 0

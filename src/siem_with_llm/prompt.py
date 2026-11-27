@@ -16,6 +16,7 @@ import re
 from .models import Alert, Enrichment
 from .questions import Question, QuestionPack
 
+RENDER_VERSION = 2  # bump when render_alert's output changes; a new layout resets promotion statistics
 UNTRUSTED_TAG = "untrusted_attacker_controlled"
 _SEE_UNTRUSTED = "see_untrusted_block"
 MAX_UNTRUSTED_CHARS = 1000

@@ -14,7 +14,7 @@ from siem_with_llm.metrics import Counters, render_prometheus
 from siem_with_llm.modes import PromotionConfig, RuleModes
 from siem_with_llm.policy import PolicyConfig
 from siem_with_llm.questions import load_pack
-from siem_with_llm.store import Store
+from siem_with_llm.store import JudgmentRecord, Store
 from siem_with_llm.wazuh_indexer import target_indices
 from siem_with_llm.worker import Worker
 
@@ -277,3 +277,79 @@ def test_wazuh_offset_time_reaches_the_utc_day_index(tmp_path):
     w.process_once()
     assert target_indices("wazuh-alerts-4.x-*", sink.records[0]["alert_time"]) == \
         "wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16"
+
+
+def _version_worker(tmp_path, model="m1", policy=PolicyConfig()):
+    store = Store(tmp_path / "s.db")
+    modes = RuleModes(store, PromotionConfig())
+    judge = Judge(load_pack(ROOT / "question_packs" / "web.yaml"),
+                  FakeBackend(by_question(0.99, 0.0, 0.0), model_name=model), Enricher([]), policy)
+    w = Worker(store, judge, {"generic": load_mapping(ROOT / "mappings" / "generic.yaml")}, modes, [], Counters(),
+               now=lambda: NOW)
+    return store, modes, w
+
+
+def _promote(modes, rule="31103"):
+    modes.set_mode("generic", rule, "auto_close", "analyst1", NOW, force=True, reason="pilot")
+
+
+def test_judgments_record_the_judge_version(tmp_path):
+    store, _, w = _version_worker(tmp_path)
+    put(store, "e1")
+    w.process_once()
+    assert store.get_judgment("generic", "e1").judge_version == w.judge.version
+
+
+def test_judge_change_demotes_auto_close_rules(tmp_path):
+    store, modes, w = _version_worker(tmp_path)
+    put(store, "e1")
+    w.process_once()
+    _promote(modes)
+    modes.set_mode("generic", "31104", "prioritize", "analyst1", NOW)
+    store.close()
+    store, modes, w = _version_worker(tmp_path, model="m2")
+    put(store, "e2")
+    w.process_once()
+    assert modes.mode_for("generic", "31103") == "observe" and modes.mode_for("generic", "31104") == "prioritize"
+    a = store.list_audit(1)[0]
+    assert a["action"] == "auto_demote" and a["detail"]["reason"] == "judge changed"
+    assert store.get_judgment("generic", "e2").mode == "observe"  # judged after the demotion
+
+
+def test_same_judge_keeps_auto_close(tmp_path):
+    store, modes, w = _version_worker(tmp_path)
+    put(store, "e1")
+    w.process_once()
+    _promote(modes)
+    store.close()
+    store, modes, w = _version_worker(tmp_path)
+    put(store, "e2")
+    w.process_once()
+    assert modes.mode_for("generic", "31103") == "auto_close"
+
+
+def test_unknown_model_name_does_not_demote_but_config_change_does(tmp_path):
+    store, modes, w = _version_worker(tmp_path)
+    put(store, "e1")
+    w.process_once()
+    _promote(modes)
+    store.close()
+    store, modes, w = _version_worker(tmp_path, model="unknown")  # LLM server not reachable at start
+    put(store, "e2")
+    w.process_once()
+    assert modes.mode_for("generic", "31103") == "auto_close"
+    store.close()
+    store, modes, w = _version_worker(tmp_path, model="unknown", policy=PolicyConfig(t_attack=0.6))
+    put(store, "e3")
+    w.process_once()
+    assert modes.mode_for("generic", "31103") == "observe"
+
+
+def test_db_from_before_judge_versions_demotes_auto_close(tmp_path):
+    store, modes, w = _version_worker(tmp_path)
+    store.save_judgment(JudgmentRecord("generic", "old", "31103", "fp", 0.99, "auto_close", 1, "auto_close", {},
+                                       "m0", 1.0, NOW))
+    _promote(modes)
+    put(store, "e1")
+    w.process_once()
+    assert modes.mode_for("generic", "31103") == "observe"

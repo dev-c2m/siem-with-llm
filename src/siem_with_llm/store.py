@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS judgments (
     latency_ms REAL NOT NULL,
     judged_at TEXT NOT NULL,
     alert_time TEXT,
+    judge_version TEXT,
     PRIMARY KEY (source, event_id)
 );
 CREATE INDEX IF NOT EXISTS judgments_rule ON judgments (source, rule_id);
@@ -57,6 +58,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
     rule_id TEXT,
     detail TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS feedback (
     source TEXT NOT NULL,
     event_id TEXT NOT NULL,
@@ -68,8 +73,11 @@ CREATE TABLE IF NOT EXISTS feedback (
 """
 
 
-SCHEMA_VERSION = 1  # PRAGMA user_version; 0 is a database from before versions existed
+SCHEMA_VERSION = 2  # PRAGMA user_version; 0 is a database from before versions existed
 PRUNE_CHUNK = 10000  # rows per transaction, so ingest is never blocked for long
+
+
+ANY_VERSION = object()  # labeled_pairs: judgments of every judge_version
 
 
 class SchemaError(Exception):
@@ -106,13 +114,15 @@ class JudgmentRecord:
     latency_ms: float
     judged_at: datetime
     alert_time: datetime | None = None  # the alert's own time, e.g. to find its daily index
+    judge_version: str | None = None  # model, question pack and settings that made it (Judge.version)
 
 
 def _judgment(r: sqlite3.Row) -> JudgmentRecord:
     return JudgmentRecord(r["source"], r["event_id"], r["rule_id"], r["verdict"], r["confidence"],
                           r["ai_action"], r["risk_score"], r["mode"], json.loads(r["probs"]), r["model"],
                           r["latency_ms"], datetime.fromisoformat(r["judged_at"]),
-                          datetime.fromisoformat(r["alert_time"]) if r["alert_time"] else None)
+                          datetime.fromisoformat(r["alert_time"]) if r["alert_time"] else None,
+                          r["judge_version"])
 
 
 class Store:
@@ -138,6 +148,8 @@ class Store:
             cols = {r["name"] for r in self._db.execute("PRAGMA table_info(judgments)")}
             if "alert_time" not in cols:  # databases from v0.0.x
                 self._db.execute("ALTER TABLE judgments ADD COLUMN alert_time TEXT")
+            if "judge_version" not in cols:  # schema 1
+                self._db.execute("ALTER TABLE judgments ADD COLUMN judge_version TEXT")
             self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except BaseException:
             self._db.execute("ROLLBACK")
@@ -218,11 +230,11 @@ class Store:
         def run(db):
             db.execute(
                 "INSERT OR REPLACE INTO judgments (source, event_id, rule_id, verdict, confidence, ai_action, "
-                "risk_score, mode, probs, model, latency_ms, judged_at, alert_time) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "risk_score, mode, probs, model, latency_ms, judged_at, alert_time, judge_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (rec.source, rec.event_id, rec.rule_id, rec.verdict, rec.confidence, rec.ai_action, rec.risk_score,
                  rec.mode, json.dumps(rec.probs), rec.model, rec.latency_ms, rec.judged_at.isoformat(),
-                 rec.alert_time.isoformat() if rec.alert_time else None))
+                 rec.alert_time.isoformat() if rec.alert_time else None, rec.judge_version))
             db.execute("UPDATE events SET status = 'done', raw = NULL WHERE source = ? AND event_id = ?",
                        (rec.source, rec.event_id))
         self._tx(run)
@@ -269,6 +281,20 @@ class Store:
             "INSERT OR REPLACE INTO rule_modes (source, rule_id, mode, updated_at) VALUES (?, ?, ?, ?)",
             (source, rule_id, mode, at.isoformat())))
 
+    def rules_in_mode(self, mode: str) -> list[tuple[str, str]]:
+        rows = self._query("SELECT source, rule_id FROM rule_modes WHERE mode = ? ORDER BY source, rule_id", (mode,))
+        return [(r["source"], r["rule_id"]) for r in rows]
+
+    def has_judgments(self) -> bool:
+        return bool(self._query("SELECT 1 FROM judgments LIMIT 1"))
+
+    def get_meta(self, key: str) -> str | None:
+        rows = self._query("SELECT value FROM meta WHERE key = ?", (key,))
+        return rows[0]["value"] if rows else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self._tx(lambda db: db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)))
+
     def list_rules(self) -> list[tuple[str, str]]:
         rows = self._query(
             "SELECT source, rule_id FROM rule_modes UNION SELECT source, rule_id FROM judgments "
@@ -299,9 +325,20 @@ class Store:
     def feedback_count(self) -> int:
         return self._query("SELECT COUNT(*) FROM feedback")[0][0]
 
-    def labeled_pairs(self, source: str, rule_id: str) -> list[tuple[str, str]]:
-        rows = self._query(
-            "SELECT j.verdict, f.label FROM judgments j JOIN feedback f "
-            "ON j.source = f.source AND j.event_id = f.event_id "
-            "WHERE j.source = ? AND j.rule_id = ? ORDER BY j.event_id", (source, rule_id))
+    def latest_judge_version(self, source: str, rule_id: str) -> str | None:
+        """judge_version of the rule's most recently saved judgment (None: none yet, or from before versions)."""
+        rows = self._query("SELECT judge_version FROM judgments WHERE source = ? AND rule_id = ? "
+                           "ORDER BY rowid DESC LIMIT 1", (source, rule_id))
+        return rows[0]["judge_version"] if rows else None
+
+    def labeled_pairs(self, source: str, rule_id: str, *,
+                      judge_version: object = ANY_VERSION) -> list[tuple[str, str]]:
+        """(verdict, label) pairs; only those of one judge_version if given (None: from before versions)."""
+        sql = ("SELECT j.verdict, f.label FROM judgments j JOIN feedback f "
+               "ON j.source = f.source AND j.event_id = f.event_id WHERE j.source = ? AND j.rule_id = ?")
+        args: tuple = (source, rule_id)
+        if judge_version is not ANY_VERSION:
+            sql += " AND j.judge_version IS ?"
+            args += (judge_version,)
+        rows = self._query(sql + " ORDER BY j.event_id", args)
         return [(r["verdict"], r["label"]) for r in rows]
