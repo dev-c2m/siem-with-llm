@@ -16,5 +16,7 @@ class FakeBackend:
         try:
             p = self._answer(messages)
         except Exception as e:  # noqa: BLE001 - simulates a server failure
-            return ProbeResult(p_yes=None, coverage=0.0, latency_ms=0.0, error=str(e))
+            # OSError (e.g. ConnectionRefusedError) stands for an unreachable server.
+            return ProbeResult(p_yes=None, coverage=0.0, latency_ms=0.0, error=str(e),
+                               retryable=isinstance(e, OSError))
         return ProbeResult(p_yes=p, coverage=1.0, latency_ms=0.0)

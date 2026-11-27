@@ -24,6 +24,8 @@ from .store import JudgmentRecord, QueuedEvent, Store
 log = logging.getLogger(__name__)
 
 UNKNOWN_MODEL = "unknown"  # what the backend reports when the LLM server did not say its model name
+LLM_RETRY_S = (1, 2, 5, 10, 30, 60)  # wait after a batch the LLM server did not answer
+STILL_FAILING_LOG_S = 60
 STALE_SWEEP = 1000  # stale events marked unjudged per pass; cheap because no LLM call
 PRUNE_EVERY_S = 86400
 
@@ -52,6 +54,11 @@ class Worker:
         self.monotonic = monotonic
         self._next_prune: float | None = None  # None: prune on the first pass
         self._checked_version: str | None = None
+        self.llm_up: bool | None = None  # None until the LLM has been asked
+        self._llm_failures = 0
+        self._llm_retry_at = 0.0
+        self._llm_logged_at = 0.0
+        self.last_pass_at = monotonic()
 
     def _emit(self, rec: JudgmentRecord) -> None:
         out = output_record(rec, self.verdict_labels)
@@ -118,12 +125,37 @@ class Worker:
             log.info("deleted records older than %d days: %d events, %d judgments",
                      self.retention_days, counts["events"], counts["judgments"])
 
+    def _llm_failed(self, n: int, error: str) -> None:
+        tick = self.monotonic()
+        delay = LLM_RETRY_S[min(self._llm_failures, len(LLM_RETRY_S) - 1)]
+        self._llm_retry_at = tick + delay
+        self.counters.add("llm_errors", n)
+        if self._llm_failures == 0:
+            log.warning("LLM server not answering (%s); %d alerts back in the queue, retrying in %ds",
+                        error, n, delay)
+            self._llm_logged_at = tick
+        elif tick - self._llm_logged_at >= STILL_FAILING_LOG_S:
+            log.warning("LLM server still failing (%s) after %d attempts; alerts wait in the queue",
+                        error, self._llm_failures + 1)
+            self._llm_logged_at = tick
+        self._llm_failures += 1
+        self.llm_up = False
+
+    def _llm_answered(self) -> None:
+        if self._llm_failures:
+            log.info("LLM server answers again after %d failed attempts", self._llm_failures)
+        self._llm_failures = 0
+        self._llm_retry_at = 0.0
+        self.llm_up = True
+
     def process_once(self) -> int:
+        self.last_pass_at = self.monotonic()
         now = self.now()
         self._maybe_prune(now)
         cutoff = now - timedelta(seconds=self.max_age_s)
         stale = self.store.claim_stale(cutoff, STALE_SWEEP)
-        batch = self.store.claim_batch(self.batch_size, newest_first=True)
+        waiting = self.monotonic() < self._llm_retry_at
+        batch = [] if waiting else self.store.claim_batch(self.batch_size, newest_first=True)
         in_flight = {q.row_id for q in stale + batch}
         try:
             for q in stale:
@@ -183,7 +215,18 @@ class Worker:
         mode_of = {id(alert): mode for _, alert, mode in todo}
         judgments = self.judge.judge([alert for _, alert, _ in todo], mode_for=lambda a: mode_of[id(a)])
         judged_at = self.now()
+        retry = [(q, j) for (q, _, _), j in zip(todo, judgments) if any(p.retryable for p in j.probes.values())]
+        if retry:
+            self.store.release([q.row_id for q, _ in retry])
+            in_flight.difference_update(q.row_id for q, _ in retry)
+            first = next(p.error for p in retry[0][1].probes.values() if p.retryable)
+            self._llm_failed(len(retry), first or "no answer")
+        else:
+            self._llm_answered()
+        retried = {q.row_id for q, _ in retry}
         for (q, alert, mode), j in zip(todo, judgments):
+            if q.row_id in retried:
+                continue
             d = j.decision
             rec = JudgmentRecord(
                 source=q.source, event_id=q.event_id, rule_id=alert.rule_id, verdict=d.verdict,

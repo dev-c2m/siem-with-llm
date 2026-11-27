@@ -107,3 +107,34 @@ def test_discovery_on_a_server_that_is_not_http(not_http_url):
     backend = OpenAICompatBackend(not_http_url, timeout_s=2)
     assert backend.discover_slots() is None
     assert backend.discover_model_name() == backend.model_name
+
+
+@pytest.mark.parametrize("status,retryable", [(500, True), (502, True), (503, True), (429, True),
+                                              (400, False), (404, False)])
+def test_http_errors_say_whether_a_retry_can_help(llm_stub, status, retryable):
+    llm_stub.set_handler(lambda req: (status, b"x"))
+    assert OpenAICompatBackend(llm_stub.url, timeout_s=0.5).probe(MSGS).retryable is retryable
+
+
+def test_unreachable_or_slow_server_is_retryable_but_a_bad_answer_is_not(llm_stub):
+    assert OpenAICompatBackend("http://127.0.0.1:9", timeout_s=0.5).probe(MSGS).retryable
+
+    def slow(req):
+        time.sleep(1.0)
+        return 200, tl(("Yes", -0.1))
+
+    llm_stub.set_handler(slow)
+    assert OpenAICompatBackend(llm_stub.url, timeout_s=0.2).probe(MSGS).retryable
+    llm_stub.set_handler(lambda req: (200, b"not json"))
+    assert not OpenAICompatBackend(llm_stub.url).probe(MSGS).retryable
+    llm_stub.set_handler(lambda req: (200, tl(("maybe", -0.1))))
+    r = OpenAICompatBackend(llm_stub.url).probe(MSGS)
+    assert r.error and not r.retryable
+
+
+def test_fake_backend_connection_errors_are_retryable():
+    def refused(m):
+        raise ConnectionRefusedError("refused")
+
+    assert FakeBackend(refused).probe(MSGS).retryable
+    assert not FakeBackend(lambda m: (_ for _ in ()).throw(RuntimeError("bug"))).probe(MSGS).retryable

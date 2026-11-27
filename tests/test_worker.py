@@ -369,3 +369,96 @@ def test_bare_feedback_sent_before_the_judgment_is_linked(tmp_path):
     w.process_once()
     assert store.feedback_label("w", "e1@node-1") == "tp_failed" and store.feedback_label("w", "e1") is None
     assert modes.mode_for("w", "31103") == "observe"  # the fp verdict was a missed true positive
+
+
+class Flaky:
+    """LLM stand-in that refuses connections until `up` is set."""
+
+    def __init__(self, answer):
+        self.up = False
+        self.calls = 0
+        self._answer = answer
+
+    def __call__(self, msgs):
+        self.calls += 1
+        if not self.up:
+            raise ConnectionRefusedError("refused")
+        return self._answer(msgs)
+
+
+class Tick:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def _flaky_worker(tmp_path, now=lambda: NOW):
+    flaky, tick = Flaky(by_question(0.99, 0.0, 0.0)), Tick()
+    store = Store(tmp_path / "s.db")
+    judge = Judge(load_pack(ROOT / "question_packs" / "web.yaml"), FakeBackend(flaky), Enricher([]), PolicyConfig())
+    c = Counters()
+    w = Worker(store, judge, {"generic": load_mapping(ROOT / "mappings" / "generic.yaml")},
+               RuleModes(store, PromotionConfig()), [], c, now=now, monotonic=tick)
+    return store, c, w, flaky, tick
+
+
+def test_llm_down_puts_alerts_back_and_waits(tmp_path):
+    store, c, w, flaky, tick = _flaky_worker(tmp_path)
+    put(store, "e1")
+    w.process_once()
+    assert store.get_judgment("generic", "e1") is None and store.pending_count() == 1
+    assert c.snapshot()["llm_errors"] == 1 and w.llm_up is False
+    calls = flaky.calls
+    w.process_once()  # still waiting: the LLM is not asked again yet
+    assert flaky.calls == calls
+    tick.t += 1.1
+    w.process_once()
+    assert flaky.calls > calls and store.pending_count() == 1  # tried again, still down
+    flaky.up = True
+    tick.t += 2.1
+    w.process_once()
+    assert store.get_judgment("generic", "e1").verdict == "tp_failed" and w.llm_up is True
+
+
+def test_llm_errors_that_a_retry_cannot_fix_still_give_uncertain(tmp_path):
+    sink = ListSink()
+
+    def bad(msgs):
+        raise ValueError("model returned nonsense")
+
+    store, _, _, w = make(tmp_path, bad, [sink])
+    put(store, "e1")
+    w.process_once()
+    assert store.get_judgment("generic", "e1").verdict == "uncertain" and store.pending_count() == 0
+
+
+def test_alert_waiting_for_the_llm_expires_as_unjudged(tmp_path):
+    clock = {"now": NOW}
+    store, c, w, _, tick = _flaky_worker(tmp_path, now=lambda: clock["now"])
+    put(store, "e1")
+    w.process_once()
+    clock["now"] = NOW + timedelta(seconds=w.max_age_s + 1)
+    tick.t += 60
+    w.process_once()
+    assert store.get_judgment("generic", "e1").verdict == "unjudged"
+
+
+def test_llm_outage_is_logged_once_and_recovery_once(tmp_path, caplog):
+    store, _, w, flaky, tick = _flaky_worker(tmp_path)
+    caplog.set_level("INFO", logger="siem_with_llm.worker")
+    for i in range(3):
+        put(store, f"e{i}")
+        tick.t += 10
+        w.process_once()
+    down = [r for r in caplog.records if "LLM" in r.getMessage() and r.levelname == "WARNING"]
+    assert len(down) == 1 and "refused" in down[0].getMessage()
+    tick.t += 60
+    w.process_once()
+    assert len([r for r in caplog.records if "still failing" in r.getMessage()]) == 1
+    flaky.up = True
+    tick.t += 60
+    w.process_once()
+    assert any("answers again" in r.getMessage() for r in caplog.records)
+    assert store.pending_count() == 0

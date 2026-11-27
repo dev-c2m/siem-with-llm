@@ -54,6 +54,7 @@ class ProbeResult:
     coverage: float  # P(Yes) + P(No) among the top candidates; low means the model wanted another answer
     latency_ms: float
     error: str | None = None
+    retryable: bool = False  # the server was unreachable or busy; the same question may work later
 
 
 @dataclass(frozen=True)
