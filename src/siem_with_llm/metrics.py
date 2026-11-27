@@ -14,12 +14,13 @@ class Counters:
     judged: dict[str, int] = field(default_factory=dict)  # per verdict
     unjudged: int = 0
     output_errors: int = 0
+    llm_errors: int = 0  # alerts put back in the queue because the LLM server did not answer
     latency_sum_ms: float = 0.0
     latency_count: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def add(self, name: str, n: int = 1) -> None:
-        if name not in ("accepted", "duplicates", "ingest_rejected", "unjudged", "output_errors"):
+        if name not in ("accepted", "duplicates", "ingest_rejected", "unjudged", "output_errors", "llm_errors"):
             raise ValueError(f"unknown counter: {name}")
         with self._lock:
             setattr(self, name, getattr(self, name) + n)
@@ -34,7 +35,7 @@ class Counters:
         with self._lock:
             return {"accepted": self.accepted, "duplicates": self.duplicates,
                     "ingest_rejected": self.ingest_rejected, "judged": dict(self.judged),
-                    "unjudged": self.unjudged, "output_errors": self.output_errors,
+                    "unjudged": self.unjudged, "output_errors": self.output_errors, "llm_errors": self.llm_errors,
                     "latency_sum_ms": self.latency_sum_ms, "latency_count": self.latency_count}
 
 
@@ -57,6 +58,7 @@ def render_prometheus(c: Counters, pending: int) -> str:
         metric("siem_with_llm_judged_total", "counter", s["judged"][verdict], {"verdict": verdict}, header=False)
     metric("siem_with_llm_unjudged_total", "counter", s["unjudged"])
     metric("siem_with_llm_output_errors_total", "counter", s["output_errors"])
+    metric("siem_with_llm_llm_errors_total", "counter", s["llm_errors"])
     metric("siem_with_llm_judge_latency_ms_sum", "counter", round(s["latency_sum_ms"], 3))
     metric("siem_with_llm_judge_latency_ms_count", "counter", s["latency_count"])
     return "\n".join(lines) + "\n"

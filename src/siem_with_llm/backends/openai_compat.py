@@ -80,18 +80,18 @@ class OpenAICompatBackend:
         req = urllib.request.Request(self._url, data=self._body(messages), headers=headers, method="POST")
         t0 = time.perf_counter()
 
-        def fail(msg: str) -> ProbeResult:
+        def fail(msg: str, retryable: bool = False) -> ProbeResult:
             return ProbeResult(p_yes=None, coverage=0.0,
-                               latency_ms=(time.perf_counter() - t0) * 1000, error=msg)
+                               latency_ms=(time.perf_counter() - t0) * 1000, error=msg, retryable=retryable)
 
         try:
             with _OPENER.open(req, timeout=self._timeout_s) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
             detail = e.read(200).decode("utf-8", "replace") if e.fp else ""
-            return fail(f"HTTP {e.code}: {detail}".strip())
+            return fail(f"HTTP {e.code}: {detail}".strip(), retryable=e.code == 429 or e.code >= 500)
         except (urllib.error.URLError, OSError) as e:  # connection refused, timeout
-            return fail(f"connection error: {getattr(e, 'reason', e)}")
+            return fail(f"connection error: {getattr(e, 'reason', e)}", retryable=True)
         latency_ms = (time.perf_counter() - t0) * 1000
 
         try:
