@@ -143,6 +143,10 @@ class WazuhIndexerSink:
         """The service re-sends judgments this recent at start, since the queue is only in memory."""
         return self.max_wait_s
 
+    def problem(self) -> str | None:
+        """For the health check: a fixed phrase while the indexer cannot be written to."""
+        return "wazuh_indexer output failing" if self._down_reason is not None else None
+
     @property
     def pending(self) -> int:
         with self._lock:

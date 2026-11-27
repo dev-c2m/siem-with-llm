@@ -163,3 +163,38 @@ def test_concurrency_auto_is_capped(tmp_path, llm_stub, caplog):
         assert svc.worker.judge.concurrency == 64 and "using 64" in caplog.text
     finally:
         svc.stop()
+
+
+class _Worker:
+    llm_up = None
+    last_pass_at = 100.0
+
+
+class _Sink:
+    def __init__(self, problem=None):
+        self._p = problem
+
+    def problem(self):
+        return self._p
+
+
+def test_monitor_reports_llm_worker_db_and_outputs(tmp_path):
+    from siem_with_llm.service import ServiceMonitor
+    store = Store(tmp_path / "s.db")
+    w = _Worker()
+    t = {"now": 110.0}
+    m = ServiceMonitor(w, [_Sink(), object()], store, stall_s=60, monotonic=lambda: t["now"])
+    assert m.problems() == []
+    assert m.gauges() == {"siem_with_llm_worker_last_pass_seconds": 10.0}
+    w.llm_up = False
+    t["now"] = 200.0
+    m2 = ServiceMonitor(w, [_Sink("wazuh_indexer output failing")], store, stall_s=60, monotonic=lambda: t["now"])
+    assert m2.problems() == ["llm server not answering", "worker stalled", "wazuh_indexer output failing"]
+    assert m2.gauges()["siem_with_llm_llm_up"] == 0
+    store.close()
+    assert "database not writable" in m.problems()
+
+
+def test_monitor_stall_time_covers_a_slow_batch():
+    from siem_with_llm.service import stall_seconds
+    assert stall_seconds(llm_timeout_s=30, n_questions=4) == 30 * 4 * 2 + 60

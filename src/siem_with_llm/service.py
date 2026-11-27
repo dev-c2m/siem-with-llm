@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import random
 import threading
+import time
 from datetime import datetime, timedelta, timezone
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from collections.abc import Mapping as MappingABC
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -84,6 +85,44 @@ def replay_recent(store: Store, sinks: Iterable[OutputSink], now: datetime,
     return n
 
 
+def stall_seconds(llm_timeout_s: float, n_questions: int) -> float:
+    """How long a worker pass may take before it counts as stuck: each worker thread asks two alerts'
+    questions one after another, and every question may run into the LLM timeout."""
+    return llm_timeout_s * n_questions * 2 + 60
+
+
+class ServiceMonitor:
+    """What /healthz and /metrics report about the parts that can fail without stopping the service."""
+
+    def __init__(self, worker, sinks: Iterable[OutputSink], store: Store, stall_s: float,
+                 monotonic: Callable[[], float] = time.monotonic):
+        self.worker, self.sinks, self.store = worker, list(sinks), store
+        self.stall_s, self.monotonic = stall_s, monotonic
+
+    def problems(self) -> list[str]:
+        out = []
+        if self.worker.llm_up is False:
+            out.append("llm server not answering")
+        if self.monotonic() - self.worker.last_pass_at > self.stall_s:
+            out.append("worker stalled")
+        try:
+            self.store.set_meta("health_check", datetime.now(timezone.utc).isoformat())
+        except Exception:  # noqa: BLE001 - any failure to write means the queue cannot move
+            out.append("database not writable")
+        for sink in self.sinks:
+            check = getattr(sink, "problem", None)
+            problem = check() if callable(check) else None
+            if problem:
+                out.append(problem)
+        return out
+
+    def gauges(self) -> dict[str, float]:
+        g = {"siem_with_llm_worker_last_pass_seconds": round(self.monotonic() - self.worker.last_pass_at, 3)}
+        if self.worker.llm_up is not None:
+            g["siem_with_llm_llm_up"] = 1 if self.worker.llm_up else 0
+        return g
+
+
 def open_store(svc: ServiceConfig) -> Store:
     Path(svc.db_path).parent.mkdir(parents=True, exist_ok=True)
     return Store(svc.db_path)
@@ -112,9 +151,11 @@ class Service:
                              # two rounds per batch keep the server's slots busy while a batch is saved
                              batch_size=2 * judge.concurrency, max_age_s=int(svc.max_age_s),
                              verdict_labels=cfg.verdict_labels, retention_days=int(svc.retention_days))
+        stall_s = stall_seconds(float(cfg.llm.timeout_s), len(judge.pack.questions))
         self.app = ServiceApp(self.store, mappings, self.modes, self.counters, svc.ingest_key(env),
                               max_body_bytes=int(svc.max_body_bytes), max_queue=int(svc.max_queue),
-                              verdict_labels=cfg.verdict_labels)
+                              verdict_labels=cfg.verdict_labels,
+                              monitor=ServiceMonitor(self.worker, sinks, self.store, stall_s))
         self._stop = threading.Event()
         self._http: ThreadingHTTPServer | None = None
         self._threads: list[threading.Thread] = []
