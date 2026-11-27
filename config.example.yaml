@@ -60,8 +60,8 @@ outputs:                   # where judgments are sent
   #   verify_hostname: true  # false only if the certificate does not name this host (chain is still checked)
   #   write_to_alert: true   # false writes to judgment_index instead of the alert
   #   judgment_index: siem-with-llm-judgments
-  #   max_wait_s: 300        # how long to wait for the alert to be indexed
-  #                          # judgments from this long before a restart are written again at start
+  #   max_wait_s: 300        # how long to wait for the alert to be indexed; time the indexer is down
+  #                          # does not count. Waiting judgments are kept in the database across restarts
   #   sources: [wazuh]       # sources written here; default: sources with a Wazuh mapping
 
 promotion:                 # criteria for auto_close, from per-rule feedback

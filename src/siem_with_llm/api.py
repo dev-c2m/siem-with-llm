@@ -90,7 +90,8 @@ class ServiceApp:
         self.max_queue = max_queue
         self.now = now
         self.verdict_labels = verdict_labels
-        self.monitor = monitor  # problems() -> list[str], gauges() -> dict; see service.ServiceMonitor
+        # problems() -> list[str], gauges() -> dict, optionally counters() -> dict; see service.ServiceMonitor
+        self.monitor = monitor
 
     def access(self, headers: MappingABC[str, str]) -> str:
         """Returns "ok", "unauthorized" (missing or wrong key) or "forbidden" (browser request to a keyless service)."""
@@ -145,7 +146,9 @@ class ServiceApp:
             if method != "GET":
                 return _json(405, {"error": "method not allowed"})
             gauges = self.monitor.gauges() if self.monitor else None
-            return 200, PROM, render_prometheus(self.counters, self.store.pending_count(), gauges).encode("utf-8")
+            extra = getattr(self.monitor, "counters", None)
+            text = render_prometheus(self.counters, self.store.pending_count(), gauges, extra() if extra else None)
+            return 200, PROM, text.encode("utf-8")
         return _json(404, {"error": "not found"})
 
     def _health(self) -> Response:

@@ -144,7 +144,7 @@ _INDEXER_OPTIONS = ("index_pattern", "write_to_alert", "judgment_index", "ca_cer
                     "max_wait_s", "sources")
 
 
-def _indexer_sink(spec: Mapping, env: Mapping[str, str]) -> OutputSink:
+def _indexer_sink(spec: Mapping, env: Mapping[str, str], store=None) -> OutputSink:
     from .wazuh_indexer import WazuhIndexerSink  # imports this module
 
     var = spec.get("password_env") or INDEXER_PASSWORD_ENV
@@ -152,10 +152,11 @@ def _indexer_sink(spec: Mapping, env: Mapping[str, str]) -> OutputSink:
     if not password:
         raise ValueError(f"wazuh_indexer output: set the indexer password in the {var} environment variable")
     options = {k: spec[k] for k in _INDEXER_OPTIONS if k in spec}
-    return WazuhIndexerSink(spec["url"], spec["username"], password, **options)
+    return WazuhIndexerSink(spec["url"], spec["username"], password, store=store, **options)
 
 
-def build_sinks(specs: Sequence[Mapping], env: Mapping[str, str] | None = None) -> list[OutputSink]:
+def build_sinks(specs: Sequence[Mapping], env: Mapping[str, str] | None = None, store=None) -> list[OutputSink]:
+    """`store` (siem_with_llm.store.Store) keeps the indexer's queue across restarts."""
     env = os.environ if env is None else env
     sinks: list[OutputSink] = []
     try:
@@ -166,7 +167,7 @@ def build_sinks(specs: Sequence[Mapping], env: Mapping[str, str] | None = None) 
             elif kind == "syslog":
                 sinks.append(SyslogSink(spec["host"], int(spec.get("port", 514)), spec.get("protocol", "udp")))
             elif kind == "wazuh_indexer":
-                sinks.append(_indexer_sink(spec, env))
+                sinks.append(_indexer_sink(spec, env, store))
             else:
                 raise ValueError(f"unknown output type: {kind!r} (expected jsonl, syslog or wazuh_indexer)")
     except Exception:

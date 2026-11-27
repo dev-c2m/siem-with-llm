@@ -39,7 +39,8 @@ class Counters:
                     "latency_sum_ms": self.latency_sum_ms, "latency_count": self.latency_count}
 
 
-def render_prometheus(c: Counters, pending: int, gauges: dict[str, float] | None = None) -> str:
+def render_prometheus(c: Counters, pending: int, gauges: dict[str, float] | None = None,
+                      counters: dict[str, float] | None = None) -> str:
     s = c.snapshot()
     lines: list[str] = []
 
@@ -63,4 +64,6 @@ def render_prometheus(c: Counters, pending: int, gauges: dict[str, float] | None
     metric("siem_with_llm_judge_latency_ms_count", "counter", s["latency_count"])
     for name in sorted(gauges or {}):
         metric(name, "gauge", gauges[name])
+    for name in sorted(counters or {}):
+        metric(name, "counter", counters[name])
     return "\n".join(lines) + "\n"

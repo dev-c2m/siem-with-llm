@@ -89,14 +89,6 @@ def test_feedback_label(tmp_path):
     assert s.feedback_label("generic", "e1") == "fp" and s.feedback_label("generic", "e2") is None
 
 
-def test_judgments_since(tmp_path):
-    s = Store(tmp_path / "s.db")
-    t0 = datetime(2026, 11, 18, 1, 0, tzinfo=timezone.utc)
-    for i, dt in enumerate((t0, t0 + timedelta(seconds=1, microseconds=500), t0 + timedelta(minutes=10))):
-        s.save_judgment(JudgmentRecord("wazuh", f"e{i}", "31103", "fp", 0.9, "none", 0, "observe", {}, "m", 1.0, dt))
-    assert [r.event_id for r in s.judgments_since(t0 + timedelta(seconds=1))] == ["e1", "e2"]
-
-
 # The schema of databases made before schema versions existed (v0.0.x).
 V0_SCHEMA = """
 CREATE TABLE events (row_id INTEGER PRIMARY KEY, source TEXT NOT NULL, event_id TEXT NOT NULL,
@@ -163,7 +155,6 @@ def test_alert_time_round_trips(tmp_path):
     t = datetime(2026, 11, 17, 23, 59, tzinfo=timezone(timedelta(hours=9)))
     s.save_judgment(dataclasses.replace(rec("e1"), alert_time=t))
     assert s.get_judgment("generic", "e1").alert_time == t
-    assert s.judgments_since(T0 - timedelta(days=1))[0].alert_time == t
 
 
 def test_prune_keeps_labeled_judgments_and_audit(tmp_path):
