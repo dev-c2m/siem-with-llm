@@ -145,7 +145,10 @@ class ServiceApp:
         if parts == ["metrics"]:
             if method != "GET":
                 return _json(405, {"error": "method not allowed"})
-            gauges = self.monitor.gauges() if self.monitor else None
+            gauges = dict(self.monitor.gauges()) if self.monitor else {}
+            oldest = self.store.oldest_pending_received_at()
+            gauges["siem_with_llm_queue_oldest_seconds"] = (
+                round((self.now() - oldest).total_seconds(), 3) if oldest else 0)
             extra = getattr(self.monitor, "counters", None)
             text = render_prometheus(self.counters, self.store.pending_count(), gauges, extra() if extra else None)
             return 200, PROM, text.encode("utf-8")
@@ -154,8 +157,10 @@ class ServiceApp:
     def _health(self) -> Response:
         """Anyone may call this, so problems are short fixed phrases: no addresses or error text."""
         try:
-            problems = self.monitor.problems() if self.monitor else []
+            problems = list(self.monitor.problems()) if self.monitor else []
             pending = self.store.pending_count()
+            if pending >= self.max_queue:
+                problems.append("queue full")  # new events get 503; the Wazuh integration spools them
         except Exception:  # noqa: BLE001 - a broken check is itself a problem
             log.exception("health check failed")
             return _json(503, {"status": "degraded", "problems": ["health check failed"]})
@@ -169,7 +174,7 @@ class ServiceApp:
             return _json(404, {"error": f"unknown source: {source}"})
         items = _parse_body(body)
         if self.store.pending_count() >= self.max_queue:
-            self.counters.add("ingest_rejected", len(items))
+            self.counters.add("queue_full", len(items))
             return _json(503, {"error": "queue full"})
         accepted = duplicates = 0
         rejected: list[dict] = []

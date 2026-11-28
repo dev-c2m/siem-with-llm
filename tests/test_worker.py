@@ -89,6 +89,24 @@ def test_stale_and_unmappable_are_unjudged(tmp_path):
     assert sum(c.unjudged.values()) == 2
 
 
+
+def test_unjudged_reasons_and_wait_are_counted(tmp_path):
+    store, _, c, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [ListSink()])
+    put(store, "fresh", received=NOW - timedelta(seconds=40))
+    put(store, "old", received=NOW - timedelta(seconds=601))
+    put(store, "nomap", source="other")
+    w.process_once()
+    assert c.unjudged == {"stale": 1, "no_mapping": 1, "mapping_failed": 0}
+    wait = c.snapshot()["wait"]
+    assert wait["count"] == 1 and wait["sum"] == 40.0
+
+
+def test_unmappable_event_is_counted_as_mapping_failed(tmp_path):
+    store, _, c, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [ListSink()])
+    store.enqueue("generic", "broken", "31103", {"id": "broken"}, NOW)  # no rule_id: normalize fails
+    w.process_once()
+    assert c.unjudged["mapping_failed"] == 1 and c.snapshot()["wait"]["count"] == 0
+
 def test_mode_from_rule_modes(tmp_path):
     sink = ListSink()
     store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))

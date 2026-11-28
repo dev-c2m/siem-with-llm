@@ -4,7 +4,7 @@ import socket
 import threading
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -72,7 +72,33 @@ def test_queue_full(tmp_path):
     app, s, _ = make(tmp_path, max_queue=1)
     call(app, "POST", "/v1/events/generic", EV)
     st, out = call(app, "POST", "/v1/events/generic", [dict(EV, id="e2"), dict(EV, id="e3")])
-    assert st == 503 and out == {"error": "queue full"} and app.counters.ingest_rejected == 2
+    assert st == 503 and out == {"error": "queue full"} and app.counters.queue_full == 2
+
+
+def test_queue_full_is_counted_apart_from_bad_events(tmp_path):
+    app, s, _ = make(tmp_path, max_queue=1)
+    call(app, "POST", "/v1/events/generic", EV)
+    st, _ = call(app, "POST", "/v1/events/generic", [dict(EV, id="e2"), {"id": "bad"}])
+    assert st == 503 and app.counters.queue_full == 2 and app.counters.ingest_rejected == 0
+
+
+def test_healthz_reports_queue_full(tmp_path):
+    app, _, _ = make(tmp_path, max_queue=1)
+    call(app, "POST", "/v1/events/generic", EV)
+    st, out = call(app, "GET", "/healthz", key=None)
+    assert st == 503 and out["problems"] == ["queue full"]
+
+
+def test_metrics_queue_oldest_seconds(tmp_path):
+    app, s, _ = make(tmp_path)
+    s.enqueue("generic", "old", "1", {}, T0 - timedelta(seconds=90))
+    s.enqueue("generic", "new", "1", {}, T0 - timedelta(seconds=5))
+    assert "siem_with_llm_queue_oldest_seconds 90.0" in call(app, "GET", "/metrics")[1]
+
+
+def test_metrics_queue_oldest_is_zero_when_empty(tmp_path):
+    app, _, _ = make(tmp_path)
+    assert "siem_with_llm_queue_oldest_seconds 0" in call(app, "GET", "/metrics")[1]
 
 
 def test_feedback_and_judgment_lookup(tmp_path):

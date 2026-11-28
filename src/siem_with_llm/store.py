@@ -229,6 +229,11 @@ class Store:
     def pending_count(self) -> int:
         return self._query("SELECT COUNT(*) FROM events WHERE status IN ('pending', 'processing')")[0][0]
 
+    def oldest_pending_received_at(self) -> datetime | None:
+        """When the event that has waited longest in the queue arrived (None: the queue is empty)."""
+        rows = self._query("SELECT MIN(received_at) FROM events WHERE status IN ('pending', 'processing')")
+        return datetime.fromisoformat(rows[0][0]) if rows[0][0] else None
+
     def raw_of(self, source: str, event_id: str) -> dict | None:
         rows = self._query("SELECT raw FROM events WHERE source = ? AND event_id = ?", (source, event_id))
         return json.loads(rows[0]["raw"]) if rows and rows[0]["raw"] else None
