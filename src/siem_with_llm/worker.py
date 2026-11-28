@@ -106,7 +106,7 @@ class Worker:
                              self.modes.mode_for(q.source, q.rule_id), {}, self.judge.backend.model_name,
                              0.0, now, self._alert_time(q), self.judge.version)
         self._save(rec, q, in_flight)
-        self.counters.add("unjudged")
+        self.counters.add_unjudged("stale")
         self._emit(rec)
 
     def _maybe_prune(self, now: datetime) -> None:

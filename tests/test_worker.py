@@ -86,7 +86,7 @@ def test_stale_and_unmappable_are_unjudged(tmp_path):
     assert w.process_once() == 2
     assert {(r["event_id"], r["verdict"], r["ai_action"]) for r in sink.records} == {
         ("old", "unjudged", "none"), ("ghost", "unjudged", "none")}
-    assert c.unjudged == 2
+    assert sum(c.unjudged.values()) == 2
 
 
 def test_mode_from_rule_modes(tmp_path):
