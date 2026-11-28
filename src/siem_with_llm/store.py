@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS feedback (
 # Indexes on columns added by a migration: created after it, since an old table lacks them before.
 _LATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS events_src ON events (src_ip, alert_ts);
+CREATE INDEX IF NOT EXISTS events_src_done ON events (received_at) WHERE status = 'done' AND src_ip IS NOT NULL;
 """
 
 SCHEMA_VERSION = 3  # PRAGMA user_version; 0 is a database from before versions existed
@@ -205,7 +206,10 @@ class Store:
                 src_ip: str | None = None, alert_ts: datetime | None = None) -> bool:
         """Queues an event once. src_ip and the alert's time (received_at if unknown) are kept for
         src_alert_count."""
-        when = _ts(_utc(alert_ts or received_at))
+        try:
+            when = _ts(_utc(alert_ts or received_at))
+        except OverflowError:  # an alert time near year 1 or 9999 cannot be moved to UTC
+            when = _ts(_utc(received_at))
         try:
             if src_ip is not None:
                 src_ip.encode("utf-8")
@@ -270,11 +274,29 @@ class Store:
         judge and alerts from before a restart."""
         if not src_ip:
             return 0
-        at = _utc(at)
-        window = timedelta(seconds=window_s)
+        try:
+            src_ip.encode("utf-8")
+            at = _utc(at)
+            window = timedelta(seconds=window_s)
+            lo, hi = at - window, at + window
+        except (UnicodeEncodeError, OverflowError):  # never stored like this (see enqueue)
+            return 0
         return self._query("SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE src_ip = ? "
                            "AND alert_ts BETWEEN ? AND ? LIMIT ?)",
-                           (src_ip, _ts(at - window), _ts(at + window), cap))[0][0]
+                           (src_ip, _ts(lo), _ts(hi), cap))[0][0]
+
+    def clear_src_before(self, before: datetime, chunk: int = PRUNE_CHUNK) -> int:
+        """Forgets the source IP and alert time of finished events received before `before`: they are only
+        kept to count a source's alerts, and real log values are not kept longer than needed."""
+        sql = ("UPDATE events SET src_ip = NULL, alert_ts = NULL WHERE row_id IN (SELECT row_id FROM events "
+               "INDEXED BY events_src_done "
+               "WHERE status = 'done' AND src_ip IS NOT NULL AND received_at < ? LIMIT ?)")
+        total = 0
+        while True:
+            n = self._tx(lambda db: db.execute(sql, (_ts(before), chunk)).rowcount)
+            total += n
+            if n < chunk:
+                return total
 
     def raw_of(self, source: str, event_id: str) -> dict | None:
         rows = self._query("SELECT raw FROM events WHERE source = ? AND event_id = ?", (source, event_id))

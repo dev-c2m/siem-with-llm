@@ -266,3 +266,10 @@ def test_ingest_stores_src_ip_and_alert_time(tmp_path):
     app, s, _ = make(tmp_path)
     call(app, "POST", "/v1/events/generic", dict(EV, timestamp="2026-11-18T00:00:00+09:00"))
     assert s.src_alert_count("203.0.113.5", datetime(2026, 11, 17, 15, 0, tzinfo=timezone.utc), 1) == 1
+
+
+def test_ingest_accepts_an_alert_time_out_of_range(tmp_path):
+    app, s, _ = make(tmp_path)
+    st, out = call(app, "POST", "/v1/events/generic",
+                   [dict(EV, id="far", timestamp="0001-01-01T00:00:00+09:00"), dict(EV, id="ok")])
+    assert st == 202 and out["accepted"] == 2
