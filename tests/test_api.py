@@ -260,3 +260,9 @@ def test_metrics_include_monitor_gauges(tmp_path):
     app, _, _ = make(tmp_path, monitor=Monitor(gauges=gauges))
     st, text = call(app, "GET", "/metrics")
     assert "siem_with_llm_llm_up 0" in text and "siem_with_llm_worker_last_pass_seconds 1.5" in text
+
+
+def test_ingest_stores_src_ip_and_alert_time(tmp_path):
+    app, s, _ = make(tmp_path)
+    call(app, "POST", "/v1/events/generic", dict(EV, timestamp="2026-11-18T00:00:00+09:00"))
+    assert s.src_alert_count("203.0.113.5", datetime(2026, 11, 17, 15, 0, tzinfo=timezone.utc), 1) == 1

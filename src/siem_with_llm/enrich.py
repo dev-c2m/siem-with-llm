@@ -40,6 +40,10 @@ class Enricher:
         self._calls = 0
 
     @property
+    def window_s(self) -> int:
+        return int(self._window.total_seconds())
+
+    @property
     def tracked_sources(self) -> int:
         return len(self._seen)
 
@@ -77,12 +81,15 @@ class Enricher:
         for ip in [ip for ip, times in self._seen.items() if times[-1] < horizon]:
             del self._seen[ip]
 
-    def enrich(self, alert: Alert, now: datetime | None = None) -> Enrichment:
-        ts = alert.timestamp or now or datetime.now(timezone.utc)
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
+    def enrich(self, alert: Alert, now: datetime | None = None, src_alert_count: int | None = None) -> Enrichment:
+        """src_alert_count, if given (the service counts its queue), replaces the in-memory count."""
+        if src_alert_count is None:
+            ts = alert.timestamp or now or datetime.now(timezone.utc)
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            src_alert_count = self._count(alert.src_ip, ts)
         ratio = None
         if alert.resp_bytes is not None and alert.baseline_bytes:
             ratio = alert.resp_bytes / alert.baseline_bytes
-        return Enrichment(resp_ratio=ratio, src_alert_count=self._count(alert.src_ip, ts),
+        return Enrichment(resp_ratio=ratio, src_alert_count=src_alert_count,
                           src_is_block_exempt=self._is_block_exempt(alert.src_ip))

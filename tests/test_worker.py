@@ -107,6 +107,61 @@ def test_unmappable_event_is_counted_as_mapping_failed(tmp_path):
     w.process_once()
     assert c.unjudged["mapping_failed"] == 1 and c.snapshot()["wait"]["count"] == 0
 
+
+def _recording(prompts):
+    def answer(msgs):
+        prompts.append(msgs[-1]["content"])
+        return by_question(0.99, 0.0, 0.0)(msgs)
+    return answer
+
+
+def _put_src(store, eid, received=NOW, alert_ts=NOW, ip="203.0.113.5"):
+    store.enqueue("generic", eid, "31103", {"id": eid, "rule_id": "31103", "src_ip": ip}, received,
+                  src_ip=ip, alert_ts=alert_ts)
+
+
+def test_src_alerts_counts_queued_and_stale_alerts(tmp_path):
+    prompts = []
+    store, _, _, w = make(tmp_path, _recording(prompts), [ListSink()])
+    w.batch_size = 1
+    _put_src(store, "e0", received=NOW - timedelta(seconds=700))  # too old: unjudged, still counted
+    for i in range(1, 4):
+        _put_src(store, f"e{i}", received=NOW - timedelta(seconds=1))
+    w.process_once()
+    assert prompts and all("src_alerts=4" in p for p in prompts)
+
+
+def test_src_alerts_survive_a_restart(tmp_path):
+    prompts = []
+    store, _, _, w = make(tmp_path, _recording(prompts), [ListSink()])
+    w.batch_size = 1
+    for i in range(3):
+        _put_src(store, f"e{i}", received=NOW - timedelta(seconds=i))
+    w.process_once()
+    store.close()
+    store2, _, _, w2 = make(tmp_path, _recording(prompts), [ListSink()])
+    w2.batch_size = 1
+    w2.process_once()
+    assert "src_alerts=3" in prompts[-1]
+
+
+def test_event_from_before_v3_counts_itself(tmp_path):
+    prompts = []
+    store, _, _, w = make(tmp_path, _recording(prompts), [ListSink()])
+    put(store, "legacy")  # queued without src_ip / alert_ts, like an event from before schema 3
+    w.process_once()
+    assert prompts and all("src_alerts=1" in p for p in prompts)
+
+
+def test_alert_without_time_counts_by_received_time(tmp_path):
+    prompts = []
+    store, _, _, w = make(tmp_path, _recording(prompts), [ListSink()])
+    w.batch_size = 1
+    _put_src(store, "a", received=NOW - timedelta(seconds=10), alert_ts=None)
+    _put_src(store, "b", received=NOW, alert_ts=None)
+    w.process_once()
+    assert "src_alerts=2" in prompts[0]
+
 def test_mode_from_rule_modes(tmp_path):
     sink = ListSink()
     store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))

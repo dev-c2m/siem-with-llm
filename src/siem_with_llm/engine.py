@@ -60,9 +60,10 @@ class Judge:
     def _ask_in_a_row(self, alert_text: str, questions: Sequence[Question]) -> dict[str, tuple]:
         return {q.key: self._probe(build_messages(self.pack, alert_text, q)) for q in questions}
 
-    def judge(self, alerts: Sequence[Alert],
-              mode_for: Callable[[Alert], str] = lambda a: "observe") -> list[Judgment]:
-        enriched = [(a, self.enricher.enrich(a)) for a in alerts]
+    def judge(self, alerts: Sequence[Alert], mode_for: Callable[[Alert], str] = lambda a: "observe",
+              src_count_for: Callable[[Alert], int] | None = None) -> list[Judgment]:
+        enriched = [(a, self.enricher.enrich(a, src_alert_count=src_count_for(a) if src_count_for else None))
+                    for a in alerts]
         plans = []
         for a, enr in enriched:
             skip = skipped_questions(a, self.policy)
