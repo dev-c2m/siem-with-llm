@@ -9,8 +9,10 @@ import json
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from .enrich import MAX_PER_SOURCE
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -21,6 +23,8 @@ CREATE TABLE IF NOT EXISTS events (
     raw TEXT,
     received_at TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done')),
+    src_ip TEXT,
+    alert_ts TEXT,
     UNIQUE (source, event_id)
 );
 CREATE INDEX IF NOT EXISTS events_status ON events (status, received_at, row_id);
@@ -80,7 +84,12 @@ CREATE TABLE IF NOT EXISTS feedback (
 """
 
 
-SCHEMA_VERSION = 2  # PRAGMA user_version; 0 is a database from before versions existed
+# Indexes on columns added by a migration: created after it, since an old table lacks them before.
+_LATE_INDEXES = """
+CREATE INDEX IF NOT EXISTS events_src ON events (src_ip, alert_ts);
+"""
+
+SCHEMA_VERSION = 3  # PRAGMA user_version; 0 is a database from before versions existed
 PRUNE_CHUNK = 10000  # rows per transaction, so ingest is never blocked for long
 
 
@@ -89,6 +98,11 @@ ANY_VERSION = object()  # labeled_pairs: judgments of every judge_version
 
 class SchemaError(Exception):
     """The database was made by a newer version of siem-with-llm."""
+
+
+def _utc(dt: datetime) -> datetime:
+    """A time without a zone is taken as UTC."""
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
 def _ts(dt: datetime) -> str:
@@ -148,6 +162,7 @@ class Store:
             self._db.executescript(_SCHEMA)
             if version < SCHEMA_VERSION:
                 self._migrate()
+            self._db.executescript(_LATE_INDEXES)
 
     def _migrate(self) -> None:
         self._db.execute("BEGIN IMMEDIATE")
@@ -157,6 +172,10 @@ class Store:
                 self._db.execute("ALTER TABLE judgments ADD COLUMN alert_time TEXT")
             if "judge_version" not in cols:  # schema 1
                 self._db.execute("ALTER TABLE judgments ADD COLUMN judge_version TEXT")
+            event_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(events)")}
+            for col in ("src_ip", "alert_ts"):  # schema 2
+                if col not in event_cols:
+                    self._db.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT")
             self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except BaseException:
             self._db.execute("ROLLBACK")
@@ -182,16 +201,26 @@ class Store:
         with self._lock:
             return self._db.execute(sql, args).fetchall()
 
-    def enqueue(self, source: str, event_id: str, rule_id: str, raw: dict, received_at: datetime) -> bool:
+    def enqueue(self, source: str, event_id: str, rule_id: str, raw: dict, received_at: datetime,
+                src_ip: str | None = None, alert_ts: datetime | None = None) -> bool:
+        """Queues an event once. src_ip and the alert's time (received_at if unknown) are kept for
+        src_alert_count."""
+        when = _ts(_utc(alert_ts or received_at))
+        try:
+            if src_ip is not None:
+                src_ip.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate from an attacker value: queue the alert, skip the count
+            src_ip = None
+
         def run(db):
             # A judgment outlives its event when old events are pruned; it still marks the alert as seen.
             if db.execute("SELECT 1 FROM judgments WHERE source = ? AND event_id = ?", (source, event_id)).fetchone():
                 return False
             cur = db.execute(
-                "INSERT OR IGNORE INTO events (source, event_id, rule_id, raw, received_at, status) "
-                "VALUES (?, ?, ?, ?, ?, 'pending')",
+                "INSERT OR IGNORE INTO events (source, event_id, rule_id, raw, received_at, status, src_ip, "
+                "alert_ts) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
                 # ASCII JSON: a lone surrogate in an attacker value cannot break the insert.
-                (source, event_id, rule_id, json.dumps(raw), _ts(received_at)))
+                (source, event_id, rule_id, json.dumps(raw), _ts(received_at), src_ip, when))
             return cur.rowcount == 1
         return self._tx(run)
 
@@ -233,6 +262,19 @@ class Store:
         """When the event that has waited longest in the queue arrived (None: the queue is empty)."""
         rows = self._query("SELECT MIN(received_at) FROM events WHERE status IN ('pending', 'processing')")
         return datetime.fromisoformat(rows[0][0]) if rows[0][0] else None
+
+    def src_alert_count(self, src_ip: str | None, at: datetime, window_s: int, cap: int = MAX_PER_SOURCE) -> int:
+        """Queued events (any status) from src_ip whose alert time is within window_s of `at`, either side.
+
+        Counting the queue rather than judged alerts includes alerts still waiting, alerts too old to
+        judge and alerts from before a restart."""
+        if not src_ip:
+            return 0
+        at = _utc(at)
+        window = timedelta(seconds=window_s)
+        return self._query("SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE src_ip = ? "
+                           "AND alert_ts BETWEEN ? AND ? LIMIT ?)",
+                           (src_ip, _ts(at - window), _ts(at + window), cap))[0][0]
 
     def raw_of(self, source: str, event_id: str) -> dict | None:
         rows = self._query("SELECT raw FROM events WHERE source = ? AND event_id = ?", (source, event_id))

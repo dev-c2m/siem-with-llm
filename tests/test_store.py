@@ -119,7 +119,7 @@ def _user_version(path) -> int:
 
 def test_new_db_gets_schema_version(tmp_path):
     Store(tmp_path / "s.db").close()
-    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 2
+    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 3
 
 
 def test_unversioned_db_is_adopted(tmp_path):
@@ -135,7 +135,7 @@ def test_unversioned_db_is_adopted(tmp_path):
     s.save_judgment(dataclasses.replace(rec("e2"), alert_time=T0))
     assert s.get_judgment("generic", "e2").alert_time == T0
     s.close()
-    assert _user_version(db) == 2
+    assert _user_version(db) == SCHEMA_VERSION
     Store(db).close()  # opening again is a no-op
 
 
@@ -238,7 +238,7 @@ def test_v1_db_gains_judge_version(tmp_path):
     s = Store(db)
     assert s.get_judgment("generic", "e1").judge_version is None
     s.close()
-    assert _user_version(db) == 2
+    assert _user_version(db) == SCHEMA_VERSION
 
 
 def test_latest_judge_version_and_pairs_of_one_version(tmp_path):
@@ -265,3 +265,68 @@ def test_meta_and_rules_in_mode(tmp_path):
     assert s.has_judgments() is False
     s.save_judgment(rec("e1"))
     assert s.has_judgments() is True
+
+
+T = datetime(2026, 11, 28, 3, 0, tzinfo=timezone.utc)
+
+
+def test_src_count_counts_both_sides_of_the_window(tmp_path):
+    s = Store(tmp_path / "s.db")
+    for i, dt in enumerate((-400, -200, 0, 250, 301)):
+        s.enqueue("wazuh", f"e{i}", "1", {}, T, src_ip="203.0.113.5", alert_ts=T + timedelta(seconds=dt))
+    s.enqueue("wazuh", "other", "1", {}, T, src_ip="203.0.113.6", alert_ts=T)
+    assert s.src_alert_count("203.0.113.5", T, 300) == 3
+    assert s.src_alert_count(None, T, 300) == 0
+
+
+def test_src_count_compares_times_across_offsets(tmp_path):
+    s = Store(tmp_path / "s.db")
+    kst = timezone(timedelta(hours=9))
+    s.enqueue("wazuh", "a", "1", {}, T, src_ip="203.0.113.5", alert_ts=T.astimezone(kst))
+    s.enqueue("wazuh", "b", "1", {}, T, src_ip="203.0.113.5", alert_ts=T + timedelta(seconds=10))
+    assert s.src_alert_count("203.0.113.5", T.astimezone(kst), 60) == 2
+
+
+def test_src_count_ignores_resent_duplicates(tmp_path):
+    s = Store(tmp_path / "s.db")
+    for _ in range(3):
+        s.enqueue("wazuh", "same", "1", {}, T, src_ip="203.0.113.5", alert_ts=T)
+    assert s.src_alert_count("203.0.113.5", T, 300) == 1
+
+
+def test_src_count_stops_at_cap(tmp_path):
+    s = Store(tmp_path / "s.db")
+    for i in range(5):
+        s.enqueue("wazuh", f"e{i}", "1", {}, T, src_ip="203.0.113.5", alert_ts=T)
+    assert s.src_alert_count("203.0.113.5", T, 300, cap=3) == 3
+
+
+def test_src_count_uses_received_time_when_the_alert_has_none(tmp_path):
+    s = Store(tmp_path / "s.db")
+    s.enqueue("wazuh", "a", "1", {}, T, src_ip="203.0.113.5")
+    assert s.src_alert_count("203.0.113.5", T + timedelta(seconds=30), 60) == 1
+
+
+def test_v2_db_gains_src_columns(tmp_path):
+    db = tmp_path / "s.db"
+    con = sqlite3.connect(db)
+    con.executescript(V0_SCHEMA)
+    con.execute("ALTER TABLE judgments ADD COLUMN alert_time TEXT")
+    con.execute("ALTER TABLE judgments ADD COLUMN judge_version TEXT")
+    con.execute("INSERT INTO events (source, event_id, rule_id, raw, received_at, status) "
+                "VALUES ('wazuh', 'old', '1', '{}', ?, 'pending')", (T.isoformat(timespec="microseconds"),))
+    con.execute("PRAGMA user_version = 2")
+    con.commit()
+    con.close()
+    s = Store(db)
+    assert _user_version(db) == SCHEMA_VERSION == 3
+    assert s.claim_batch(10)[0].event_id == "old"
+    assert s.src_alert_count("203.0.113.5", T, 300) == 0
+    s.enqueue("wazuh", "new", "1", {}, T, src_ip="203.0.113.5", alert_ts=T)
+    assert s.src_alert_count("203.0.113.5", T, 300) == 1
+
+
+def test_unencodable_src_ip_is_not_kept(tmp_path):
+    s = Store(tmp_path / "s.db")
+    assert s.enqueue("wazuh", "a", "1", {}, T, src_ip="203.0.113.5\ud800", alert_ts=T) is True
+    assert s.claim_batch(1)[0].event_id == "a"
