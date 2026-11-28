@@ -36,7 +36,7 @@ service:
   api_key_env: SIEM_WITH_LLM_INGEST_KEY   # environment variable holding the ingest API key
   db_path: siem-with-llm.db               # SQLite file: queue, judgments, feedback, modes
   max_age_s: 600           # older events are recorded as unjudged without the LLM
-  max_queue: 10000         # new events get 503 when the queue is this full
+  max_queue: 10000         # new events get 503 when the queue is this full; /healthz reports "queue full"
   max_body_bytes: 1000000  # maximum request body size
   retention_days: 0        # delete finished events and unlabeled judgments older than this; 0 keeps all
                            # (auto-closed fp judgments are kept so a late tp label still demotes the rule)
