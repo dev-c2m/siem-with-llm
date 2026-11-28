@@ -28,6 +28,8 @@ LLM_RETRY_S = (1, 2, 5, 10, 30, 60)  # wait after a batch the LLM server did not
 STILL_FAILING_LOG_S = 60
 STALE_SWEEP = 1000  # stale events marked unjudged per pass; cheap because no LLM call
 PRUNE_EVERY_S = 86400
+SRC_KEEP_S = 3600  # a finished event's source IP and time are kept this long, to count its neighbours
+SRC_CLEAR_EVERY_S = 300
 
 
 def _utcnow() -> datetime:
@@ -53,6 +55,7 @@ class Worker:
         self.retention_days = retention_days
         self.monotonic = monotonic
         self._next_prune: float | None = None  # None: prune on the first pass
+        self._next_src_clear: float | None = None
         self._checked_version: str | None = None
         self.llm_up: bool | None = None  # None until the LLM has been asked
         self._llm_failures = 0
@@ -114,8 +117,29 @@ class Worker:
         queued before schema 3 has no src_ip row of its own."""
         if not alert.src_ip:
             return 0
-        n = self.store.src_alert_count(alert.src_ip, alert.timestamp or q.received_at, self.judge.enricher.window_s)
+        try:
+            n = self.store.src_alert_count(alert.src_ip, alert.timestamp or q.received_at,
+                                           self.judge.enricher.window_s)
+        except Exception as e:  # noqa: BLE001 - one alert's context must not stop the batch
+            log.warning("could not count alerts of the source: source=%s event_id=%s (%s)",
+                        q.source, q.event_id, type(e).__name__)
+            n = 1
         return max(n, 1)
+
+    @property
+    def src_keep_s(self) -> int:
+        # Long enough for any alert still young enough to judge to see its neighbours.
+        return max(SRC_KEEP_S, 2 * (self.max_age_s + self.judge.enricher.window_s))
+
+    def _maybe_clear_src(self, now: datetime) -> None:
+        tick = self.monotonic()
+        if self._next_src_clear is not None and tick < self._next_src_clear:
+            return
+        self._next_src_clear = tick + SRC_CLEAR_EVERY_S
+        try:
+            self.store.clear_src_before(now - timedelta(seconds=self.src_keep_s))
+        except Exception:  # noqa: BLE001 - cleanup must not stop judging
+            log.exception("could not clear source IPs of finished events")
 
     def _maybe_prune(self, now: datetime) -> None:
         if self.retention_days <= 0:
@@ -160,6 +184,7 @@ class Worker:
         self.last_pass_at = self.monotonic()
         now = self.now()
         self._maybe_prune(now)
+        self._maybe_clear_src(now)
         cutoff = now - timedelta(seconds=self.max_age_s)
         stale = self.store.claim_stale(cutoff, STALE_SWEEP)
         waiting = self.monotonic() < self._llm_retry_at

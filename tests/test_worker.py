@@ -16,7 +16,7 @@ from siem_with_llm.policy import PolicyConfig
 from siem_with_llm.questions import load_pack
 from siem_with_llm.store import JudgmentRecord, Store
 from siem_with_llm.wazuh_indexer import target_indices
-from siem_with_llm.worker import Worker
+from siem_with_llm.worker import SRC_KEEP_S, Worker
 
 ROOT = Path(__file__).parents[1]
 NOW = datetime(2026, 11, 18, 1, 0, tzinfo=timezone.utc)
@@ -535,3 +535,38 @@ def test_llm_outage_is_logged_once_and_recovery_once(tmp_path, caplog):
     w.process_once()
     assert any("answers again" in r.getMessage() for r in caplog.records)
     assert store.pending_count() == 0
+
+
+def test_unencodable_src_ip_does_not_stall_the_batch(tmp_path):
+    sink = ListSink()
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    _put_src(store, "bad", ip="203.0.113.5\ud800")
+    _put_src(store, "good", ip="203.0.113.6")
+    w.process_once()
+    assert {r["event_id"] for r in sink.records} == {"bad", "good"}
+
+
+def test_out_of_range_alert_time_does_not_stall_the_batch(tmp_path):
+    sink = ListSink()
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    for eid, ts in (("future", "9999-12-31T23:59:59Z"), ("past", "0001-01-01T00:00:00Z")):
+        store.enqueue("generic", eid, "31103", {"id": eid, "rule_id": "31103", "src_ip": "203.0.113.5",
+                                                "timestamp": ts}, NOW, src_ip="203.0.113.5")
+    w.process_once()
+    assert {r["event_id"] for r in sink.records} == {"future", "past"}
+
+
+def _done(store, eid):
+    store.save_judgment(JudgmentRecord("generic", eid, "31103", "fp", 0.9, "none", 0, "observe", {}, "m", 1.0, NOW))
+
+
+def test_src_ip_of_finished_events_is_cleared_after_the_window(tmp_path):
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [ListSink()])
+    _put_src(store, "old", received=NOW - timedelta(seconds=SRC_KEEP_S + 1))
+    _put_src(store, "recent", received=NOW - timedelta(seconds=SRC_KEEP_S - 60))
+    _done(store, "old")
+    _done(store, "recent")
+    w.process_once()
+    rows = {r["event_id"]: (r["src_ip"], r["alert_ts"])
+            for r in store._query("SELECT event_id, src_ip, alert_ts FROM events")}
+    assert rows["old"] == (None, None) and rows["recent"][0] == "203.0.113.5"
