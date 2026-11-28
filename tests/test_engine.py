@@ -166,3 +166,13 @@ def test_settings_that_do_not_change_verdicts_keep_the_digest():
         return Judge(PACK, FakeBackend(by_question(0.9, 0.0, 0.0)), Enricher([]), policy).config_digest
 
     assert digest(PolicyConfig(review_sample_rate=0.5, auto_close_min_confidence=0.99)) == digest(PolicyConfig())
+
+
+def test_given_src_count_is_used_and_not_remembered():
+    prompts = []
+    def answer(msgs):
+        prompts.append(msgs[-1]["content"])
+        return by_question(0.99, 0.0, 0.0)(msgs)
+    enr = Enricher([])
+    Judge(PACK, FakeBackend(answer), enr, PolicyConfig()).judge(alerts(2), src_count_for=lambda a: 7)
+    assert enr.tracked_sources == 0 and prompts and all("src_alerts=7" in p for p in prompts)

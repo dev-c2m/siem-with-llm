@@ -109,6 +109,14 @@ class Worker:
         self.counters.add_unjudged(reason)
         self._emit(rec)
 
+    def _src_count(self, q: QueuedEvent, alert: Alert) -> int:
+        """Alerts from the same IP in the queue, judged or not. At least 1 (the alert itself): an event
+        queued before schema 3 has no src_ip row of its own."""
+        if not alert.src_ip:
+            return 0
+        n = self.store.src_alert_count(alert.src_ip, alert.timestamp or q.received_at, self.judge.enricher.window_s)
+        return max(n, 1)
+
     def _maybe_prune(self, now: datetime) -> None:
         if self.retention_days <= 0:
             return
@@ -216,7 +224,9 @@ class Worker:
 
         version = self.judge.version
         mode_of = {id(alert): mode for _, alert, mode in todo}
-        judgments = self.judge.judge([alert for _, alert, _ in todo], mode_for=lambda a: mode_of[id(a)])
+        count_of = {id(alert): self._src_count(q, alert) for q, alert, _ in todo}
+        judgments = self.judge.judge([alert for _, alert, _ in todo], mode_for=lambda a: mode_of[id(a)],
+                                     src_count_for=lambda a: count_of[id(a)])
         judged_at = self.now()
         retry = [(q, j) for (q, _, _), j in zip(todo, judgments) if any(p.retryable for p in j.probes.values())]
         if retry:
