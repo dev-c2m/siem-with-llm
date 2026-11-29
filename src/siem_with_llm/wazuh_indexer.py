@@ -143,6 +143,7 @@ class WazuhIndexerSink:
             handlers.append(urllib.request.HTTPSHandler(context=indexer_ssl_context(ca_cert, verify_hostname)))
         self._opener = urllib.request.build_opener(*handlers)
         self._queue: deque[_Entry] = deque()
+        self._in_flight: list[_Entry] = []  # taken out of the queue by the pass that is writing them
         self._lock = threading.Lock()
         self._stop = threading.Event()
         # Indexer-wide failure state; only the processing thread touches it.
@@ -176,13 +177,14 @@ class WazuhIndexerSink:
     @property
     def pending(self) -> int:
         with self._lock:
-            return len(self._queue)
+            return len(self._queue) + len(self._in_flight)
 
     def stats(self) -> dict[str, float]:
         now = self._clock()
         with self._lock:
-            oldest = max((now - e.first_seen for e in self._queue), default=0.0)
-            return {"pending": len(self._queue), "oldest_s": round(oldest, 3),
+            waiting = list(self._queue) + self._in_flight
+            oldest = max((now - e.first_seen for e in waiting), default=0.0)
+            return {"pending": len(waiting), "oldest_s": round(oldest, 3),
                     "given_up": self._given_up, "dropped": self._dropped}
 
     def write(self, record: dict) -> None:
@@ -212,6 +214,7 @@ class WazuhIndexerSink:
             due = [e for e in self._queue if e.next_try <= now]
             if due:
                 self._queue = deque(e for e in self._queue if e.next_try > now)
+                self._in_flight = due
         done, tried, untried, written = 0, [], deque(due), []
         down = False
         try:
@@ -248,7 +251,7 @@ class WazuhIndexerSink:
                     self._indexer_up()
                 else:
                     down = True  # the rest waits for the pause instead of each hitting the same failure
-                    self._indexer_down(wide, now, len(untried) + len(tried) + self.pending)
+                    self._indexer_down(wide, now, self.pending - len(written))  # pending counts this pass too
         finally:
             expired = self._requeue(tried + list(untried), self._clock(), expire=not down)
             done += len(expired)
@@ -372,9 +375,9 @@ class WazuhIndexerSink:
             self._given_up += len(expired)
             log.warning("%s: gave up on %d judgments whose alert was not in the index within %.0fs (e.g. event %s)",
                         self.name, len(expired), self.max_wait_s, expired[0].record.get("event_id"))
-        if keep:
-            with self._lock:
-                self._queue.extend(keep)
+        with self._lock:
+            self._queue.extend(keep)
+            self._in_flight = []
         return expired
 
     def _indexer_down(self, reason: str, now: float, waiting: int) -> None:
