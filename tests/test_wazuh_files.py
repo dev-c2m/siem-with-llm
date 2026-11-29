@@ -33,13 +33,13 @@ def test_probs_cover_every_shipped_question():
 
 def test_role_is_minimal():
     role = load("role.json")
-    assert role["cluster_permissions"] == []
+    # _msearch and _bulk are cluster-level actions in the security plugin; nothing else is.
+    assert role["cluster_permissions"] == ["indices:data/read/msearch", "indices:data/write/bulk"]
     actions = [a for p in role["index_permissions"] for a in p["allowed_actions"]]
     assert actions and not any("*" in a or a in ("all", "indices_all", "write", "delete") for a in actions)
 
 
-def test_role_allows_update_by_query_writes():
-    # Measured on Wazuh 4.14: _update_by_query rewrites documents through these shard-level actions.
+def test_role_allows_bulk_writes_to_alerts():
+    # The sink finds each alert with _msearch and rewrites its ai field with a _bulk update.
     alerts = next(p for p in load("role.json")["index_permissions"] if p["index_patterns"] == ["wazuh-alerts-4.x-*"])
-    assert {"read", "indices:data/write/update/byquery", "indices:data/write/bulk[s]",
-            "indices:data/write/index"} == set(alerts["allowed_actions"])
+    assert {"read", "indices:data/write/bulk[s]", "indices:data/write/update"} == set(alerts["allowed_actions"])
