@@ -173,6 +173,7 @@ def test_bulk_item_429_pauses_and_keeps_only_failed(indexer, clock, caplog):
         s.write(dict(REC, event_id=f"e{i}"))
     assert s.process_due() == 2 and s.pending == 1
     assert s.problem() == "wazuh_indexer output failing" and "HTTP 429" in caplog.text
+    assert "1 judgments waiting" in caplog.text
     n = len(indexer.requests)
     clock.advance(1.0)
     assert s.process_due() == 0 and len(indexer.requests) == n  # paused
@@ -592,3 +593,15 @@ def test_build_sinks_hands_the_store_to_the_indexer(tmp_path):
         assert store.outbox_count(s.name) == 1
     finally:
         s.close()
+
+
+def test_pending_counts_entries_being_written(indexer, clock):
+    s = sink(indexer, clock=clock)
+    for i in range(3):
+        s.write(dict(REC, event_id=f"e{i}"))
+    clock.advance(4)
+    seen = []
+    indexer.on_request = lambda: seen.append((s.pending, s.stats()["pending"], s.stats()["oldest_s"]))
+    assert s.process_due() == 3
+    assert len(seen) == 2 and all(x == (3, 3, 4) for x in seen)
+    assert s.pending == 0 and s.stats()["oldest_s"] == 0
