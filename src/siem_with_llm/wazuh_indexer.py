@@ -74,6 +74,17 @@ def _status_kind(status: int) -> str:
     return "indexer" if status in _INDEXER_WIDE_HTTP or status >= 500 else "event"
 
 
+def _item_kind(status: int, reason: str, others_ok: bool) -> str:
+    """One _msearch or _bulk item's failure: "indexer" | "event".
+
+    Only overload and missing permission stop every write. Anything else that items beside it got
+    past (a read-only old index, an unavailable shard) is that alert's own problem, so it backs off
+    and is given up alone instead of holding up the rest."""
+    if status in (401, 429) or reason.startswith("security_exception"):
+        return "indexer"
+    return "indexer" if status >= 500 and not others_ok else "event"
+
+
 def _exc_kind(exc: Exception) -> tuple[str, str]:
     """("indexer" | "event", reason) for a request that failed as a whole."""
     if isinstance(exc, urllib.error.HTTPError):
@@ -330,16 +341,20 @@ class WazuhIndexerSink:
         except Exception as exc:  # noqa: BLE001
             kind, reason = _exc_kind(exc)
             return results + [(e, kind, reason) for e in sent]
-        for n, e in enumerate(sent):
-            item = items[n].get("update", {}) if n < len(items) and isinstance(items[n], dict) else {}
+        answered = [items[n].get("update", {}) if n < len(items) and isinstance(items[n], dict) else {}
+                    for n in range(len(sent))]
+        any_ok = any(200 <= item.get("status", 0) < 300 for item in answered)
+        for e, item in zip(sent, answered):
             status = item.get("status", 0)
             if 200 <= status < 300:
                 results.append((e, "ok", ""))
             elif status == 404:  # the alert went away between the search and the write
                 results.append((e, "wait", ""))
+            elif not status:
+                results.append((e, "event", "no answer for it"))
             else:
-                reason = f"HTTP {status} {_reason(item.get('error'))}".rstrip() if status else "no answer for it"
-                results.append((e, _status_kind(status) if status else "event", reason))
+                err = _reason(item.get("error"))
+                results.append((e, _item_kind(status, err, any_ok), f"HTTP {status} {err}".rstrip()))
         return results
 
     def _find(self, entries: list[_Entry], targets: list[str]) -> list[tuple]:
@@ -349,14 +364,17 @@ class WazuhIndexerSink:
             lines.append({"index": target, "ignore_unavailable": True, "allow_no_indices": True})
             lines.append({"query": _alert_query(str(e.record["event_id"])), "size": 1, "_source": False})
         answers = self._request("POST", "/_msearch", lines).get("responses") or []
+        answers = [answers[n] if n < len(answers) and isinstance(answers[n], dict) else None
+                   for n in range(len(entries))]
+        any_ok = any(ans is not None and "error" not in ans for ans in answers)
         out: list[tuple] = []
-        for n in range(len(entries)):
-            ans = answers[n] if n < len(answers) and isinstance(answers[n], dict) else None
+        for ans in answers:
             if ans is None:
                 out.append(("event", "no answer for it"))
             elif "error" in ans:
                 status = int(ans.get("status") or 500)
-                out.append((_status_kind(status), f"HTTP {status} {_reason(ans['error'])}".rstrip()))
+                err = _reason(ans["error"])
+                out.append((_item_kind(status, err, any_ok), f"HTTP {status} {err}".rstrip()))
             else:
                 hits = (ans.get("hits") or {}).get("hits") or []
                 out.append(("hit", (hits[0]["_index"], hits[0]["_id"])) if hits else ("wait", ""))

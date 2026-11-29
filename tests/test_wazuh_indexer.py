@@ -357,6 +357,50 @@ def test_bulk_item_conflict_is_retried_for_that_judgment(indexer, clock, caplog)
     assert s.process_due() == 1
 
 
+READ_ONLY = {"type": "cluster_block_exception",
+             "reason": "index [wazuh-alerts-4.x-2026.11.01] blocked by: [FORBIDDEN/8/index write (api)];"}
+
+
+def test_read_only_index_fails_only_that_judgment_until_given_up(indexer, clock):
+    indexer.item_status = [403, 200]
+    indexer.bulk_errors = [READ_ONLY]
+    s = sink(indexer, clock=clock, max_wait_s=30)
+    s.write(dict(REC, event_id="old"))
+    s.write(dict(REC, event_id="new"))
+    assert s.process_due() == 1 and s.pending == 1 and s.problem() is None
+    indexer.item_status = [403] * 50
+    indexer.bulk_errors = [READ_ONLY] * 50
+    for _ in range(40):
+        clock.advance(5.0)
+        s.process_due()
+        assert s.problem() is None
+    assert s.pending == 0 and s.stats()["given_up"] == 1
+
+
+def test_bulk_item_5xx_beside_written_items_fails_only_that_judgment(indexer, clock):
+    indexer.item_status = [503, 200]
+    s = sink(indexer, clock=clock)
+    s.write(dict(REC, event_id="e0"))
+    s.write(dict(REC, event_id="e1"))
+    assert s.process_due() == 1 and s.pending == 1 and s.problem() is None
+
+
+def test_bulk_5xx_on_every_item_pauses(indexer, clock):
+    indexer.item_status = [503, 503]
+    s = sink(indexer, clock=clock)
+    s.write(dict(REC, event_id="e0"))
+    s.write(dict(REC, event_id="e1"))
+    assert s.process_due() == 0 and s.pending == 2 and s.problem() == "wazuh_indexer output failing"
+
+
+def test_msearch_item_5xx_beside_found_items_fails_only_that_judgment(indexer, clock):
+    indexer.item_errors = [(503, {"type": "no_shard_available_action_exception", "reason": "no shards"})]
+    s = sink(indexer, clock=clock)
+    s.write(dict(REC, event_id="e0"))
+    s.write(dict(REC, event_id="e1"))
+    assert s.process_due() == 1 and s.pending == 1 and s.problem() is None
+
+
 def test_unexpected_error_keeps_the_pass_queued(indexer, clock):
     import http.client
     s = sink(indexer, clock=clock)
