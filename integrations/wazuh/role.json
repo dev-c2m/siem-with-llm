@@ -1,5 +1,8 @@
 {
-  "cluster_permissions": [],
+  "cluster_permissions": [
+    "indices:data/read/msearch",
+    "indices:data/write/bulk"
+  ],
   "index_permissions": [
     {
       "index_patterns": [
@@ -7,9 +10,8 @@
       ],
       "allowed_actions": [
         "read",
-        "indices:data/write/update/byquery",
         "indices:data/write/bulk[s]",
-        "indices:data/write/index"
+        "indices:data/write/update"
       ]
     },
     {
