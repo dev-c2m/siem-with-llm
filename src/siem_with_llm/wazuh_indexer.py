@@ -5,6 +5,10 @@ often not indexed yet when the judgment is ready (Filebeat ships it a few second
 are queued and retried in a background thread until the alert shows up or max_wait_s passes.
 With a store, the queue is also kept in the database, so a restart does not lose it.
 
+Queued judgments go out in batches: one _msearch finds the alerts' _index and _id, one _bulk writes
+them. _update_by_query is not used: each call holds a scroll context per shard for minutes, so under
+load it ran into the cluster's scroll limit (500) after about 80 alerts and then wrote ~80 per 5 min.
+
 Failures that are about the indexer rather than one alert (unreachable, wrong password, missing
 permission, overloaded) pause all writes with a backoff and are logged once, not once per alert.
 That time does not count toward max_wait_s, and after it every alert gets max_wait_s again.
@@ -34,6 +38,7 @@ log = logging.getLogger(__name__)
 
 _UPDATE_SCRIPT = "ctx._source.ai = params.ai"
 _INDEXER_WIDE_HTTP = frozenset({401, 403, 429})
+_BATCH = 200  # judgments per _msearch and per _bulk
 _STILL_FAILING_LOG_S = 300.0
 _DAY_INDEX_FALLBACK_S = 60.0
 
@@ -47,25 +52,35 @@ class _Entry:
     row_id: int | None = None  # its outbox row, when the sink has a store
 
 
-class _NotIndexedYet(Exception):
-    pass
-
-
-def _error_reason(exc: urllib.error.HTTPError) -> str:
-    """OpenSearch's error type and reason (e.g. the missing permission), shortened; '' if absent."""
-    try:
-        body = json.loads(exc.read(65536))
-        err = body.get("error")
-        if err is None and body.get("failures"):  # _update_by_query: per-document failures
-            err = body["failures"][0].get("cause")
-    except (OSError, ValueError, AttributeError, IndexError, TypeError):
-        return ""
+def _reason(err) -> str:
+    """'type: reason' of an OpenSearch error object (its first root cause), shortened; '' if absent."""
     if not isinstance(err, dict):
         return ""
     cause = (err.get("root_cause") or [err])[0]
     if not isinstance(cause, dict):
         return ""
     return f"{cause.get('type', '')}: {str(cause.get('reason', ''))[:200]}"
+
+
+def _error_reason(exc: urllib.error.HTTPError) -> str:
+    """OpenSearch's error type and reason (e.g. the missing permission), shortened; '' if absent."""
+    try:
+        return _reason(json.loads(exc.read(65536)).get("error"))
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _status_kind(status: int) -> str:
+    return "indexer" if status in _INDEXER_WIDE_HTTP or status >= 500 else "event"
+
+
+def _exc_kind(exc: Exception) -> tuple[str, str]:
+    """("indexer" | "event", reason) for a request that failed as a whole."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return _status_kind(exc.code), f"HTTP {exc.code} {_error_reason(exc)}".rstrip()
+    if isinstance(exc, (OSError, http.client.HTTPException)):
+        return "indexer", type(exc).__name__
+    return "event", type(exc).__name__
 
 
 def _alert_query(event_id: str) -> dict:
@@ -107,7 +122,7 @@ class WazuhIndexerSink:
     def __init__(self, url: str, username: str, password: str, *, index_pattern: str = "wazuh-alerts-4.x-*",
                  write_to_alert: bool = True, judgment_index: str = "siem-with-llm-judgments",
                  ca_cert: str | None = None, verify_hostname: bool = True, max_wait_s: float = 300.0,
-                 retry_delays_s: Sequence[float] = (2, 5, 10, 30, 60), timeout_s: float = 10.0,
+                 retry_delays_s: Sequence[float] = (2, 5, 10, 30, 60), timeout_s: float = 30.0,
                  clock: Callable[[], float] = time.monotonic, start_thread: bool = True,
                  max_pending: int = 100_000, poll_s: float = 0.5, sources: Collection[str] | None = None,
                  store=None):
@@ -200,29 +215,40 @@ class WazuhIndexerSink:
         done, tried, untried, written = 0, [], deque(due), []
         down = False
         try:
-            while untried:
-                e = untried.popleft()
-                kind, reason = self._attempt(e.record, self._age(e, now))
-                if kind == "ok":
-                    done += 1
-                    written.append(e)
-                    self._indexer_up()
-                    continue
-                tried.append(e)
-                now = self._clock()
-                if kind == "indexer":
-                    down = True  # the pause backs off; the alert's own retries start over once it ends
-                    self._indexer_down(reason, now, len(untried) + len(tried) + self.pending)
-                    break  # the rest waits for the pause instead of each hitting the same failure
-                eid = e.record.get("event_id")
-                if kind == "wait":
-                    self._indexer_up()
-                    log.debug("%s: event %s not indexed yet", self.name, eid)
+            while untried and not down:
+                if self.write_to_alert:
+                    chunk = [untried.popleft() for _ in range(min(_BATCH, len(untried)))]
+                    try:
+                        results = self._write_batch(chunk, now)
+                    except Exception as exc:  # noqa: BLE001 - one bad record or response must not lose the queue
+                        results = [(e, "event", type(exc).__name__) for e in chunk]
                 else:
-                    log.log(logging.WARNING if e.attempt == 0 else logging.DEBUG,
-                            "%s: event %s: %s", self.name, eid, reason)
-                e.next_try = now + self._delay(e.attempt)
-                e.attempt += 1
+                    e = untried.popleft()
+                    results = [(e, *self._attempt(e.record, self._age(e, now)))]
+                now = self._clock()
+                wide = None
+                for e, kind, reason in results:
+                    if kind == "ok":
+                        done += 1
+                        written.append(e)
+                        continue
+                    tried.append(e)
+                    if kind == "indexer":
+                        wide = wide or reason  # its own retries start over once the pause ends
+                        continue
+                    eid = e.record.get("event_id")
+                    if kind == "wait":
+                        log.debug("%s: event %s not indexed yet", self.name, eid)
+                    else:
+                        log.log(logging.WARNING if e.attempt == 0 else logging.DEBUG,
+                                "%s: event %s: %s", self.name, eid, reason)
+                    e.next_try = now + self._delay(e.attempt)
+                    e.attempt += 1
+                if wide is None:
+                    self._indexer_up()
+                else:
+                    down = True  # the rest waits for the pause instead of each hitting the same failure
+                    self._indexer_down(wide, now, len(untried) + len(tried) + self.pending)
         finally:
             expired = self._requeue(tried + list(untried), self._clock(), expire=not down)
             done += len(expired)
@@ -242,20 +268,96 @@ class WazuhIndexerSink:
             log.exception("%s: could not remove written judgments from the database", self.name)
 
     def _attempt(self, record: dict, age_s: float) -> tuple[str, str]:
-        """("ok" | "wait" | "event" | "indexer", reason); "indexer" means no alert can be written now."""
+        """Separate-index mode, one judgment: ("ok" | "event" | "indexer", reason).
+
+        "indexer" means no judgment can be written now."""
         try:
-            self._send(record, age_s)
+            self._send(record)
             return "ok", ""
-        except _NotIndexedYet:
-            return "wait", ""
-        except urllib.error.HTTPError as exc:
-            reason = f"HTTP {exc.code} {_error_reason(exc)}".rstrip()
-            wide = exc.code in _INDEXER_WIDE_HTTP or exc.code >= 500
-            return ("indexer" if wide else "event"), reason
-        except (OSError, http.client.HTTPException) as exc:
-            return "indexer", type(exc).__name__
         except Exception as exc:  # noqa: BLE001 - one bad record or response must not lose the queue
-            return "event", type(exc).__name__
+            return _exc_kind(exc)
+
+    def _write_batch(self, chunk: list[_Entry], now: float) -> list[tuple[_Entry, str, str]]:
+        """Alert mode: finds and writes up to _BATCH judgments; (entry, "ok" | "wait" | "event" | "indexer", reason)."""
+        targets = [target_indices(self.index_pattern, e.record.get("alert_time")) if self._narrow
+                   else self.index_pattern for e in chunk]
+        try:
+            found = self._find(chunk, targets)
+        except Exception as exc:  # noqa: BLE001 - classified like any failed request
+            kind, reason = _exc_kind(exc)
+            return [(e, kind, reason) for e in chunk]
+        # Index names may not end in the day (another pattern, monthly rotation): after a while, look
+        # everywhere, and if the alert is there, stop guessing.
+        late = [i for i, (e, t) in enumerate(zip(chunk, targets))
+                if found[i][0] == "wait" and t != self.index_pattern and self._age(e, now) >= self._fallback_after_s]
+        if late:
+            try:
+                wider = self._find([chunk[i] for i in late], [self.index_pattern] * len(late))
+            except Exception as exc:  # noqa: BLE001
+                kind, reason = _exc_kind(exc)
+                wider = [(kind, reason)] * len(late)
+            for i, res in zip(late, wider):
+                found[i] = res
+            hit = next((chunk[i] for i, res in zip(late, wider) if res[0] == "hit"), None)
+            if hit is not None and self._narrow:
+                self._narrow = False
+                log.warning("%s: event %s was not in its day index (%s); searching all of %s from now on",
+                            self.name, hit.record.get("event_id"), targets[chunk.index(hit)], self.index_pattern)
+        results: list[tuple[_Entry, str, str]] = []
+        lines: list[dict] = []
+        sent: list[_Entry] = []
+        for e, res in zip(chunk, found):
+            if res[0] != "hit":
+                results.append((e, res[0], res[1] if res[0] != "wait" else ""))
+                continue
+            index, doc_id = res[1]
+            pair = [{"update": {"_index": index, "_id": doc_id, "retry_on_conflict": 3}},
+                    {"script": {"lang": "painless", "source": _UPDATE_SCRIPT, "params": {"ai": ai_fields(e.record)}}}]
+            try:
+                json.dumps(pair)
+            except (TypeError, ValueError) as exc:
+                results.append((e, "event", type(exc).__name__))
+                continue
+            lines += pair
+            sent.append(e)
+        if not sent:
+            return results
+        try:
+            items = self._request("POST", "/_bulk?refresh=false", lines).get("items") or []
+        except Exception as exc:  # noqa: BLE001
+            kind, reason = _exc_kind(exc)
+            return results + [(e, kind, reason) for e in sent]
+        for n, e in enumerate(sent):
+            item = items[n].get("update", {}) if n < len(items) and isinstance(items[n], dict) else {}
+            status = item.get("status", 0)
+            if 200 <= status < 300:
+                results.append((e, "ok", ""))
+            elif status == 404:  # the alert went away between the search and the write
+                results.append((e, "wait", ""))
+            else:
+                reason = f"HTTP {status} {_reason(item.get('error'))}".rstrip() if status else "no answer for it"
+                results.append((e, _status_kind(status) if status else "event", reason))
+        return results
+
+    def _find(self, entries: list[_Entry], targets: list[str]) -> list[tuple]:
+        """One _msearch: per entry ("hit", (index, id)) | ("wait", "") | ("event" | "indexer", reason)."""
+        lines: list[dict] = []
+        for e, target in zip(entries, targets):
+            lines.append({"index": target, "ignore_unavailable": True, "allow_no_indices": True})
+            lines.append({"query": _alert_query(str(e.record["event_id"])), "size": 1, "_source": False})
+        answers = self._request("POST", "/_msearch", lines).get("responses") or []
+        out: list[tuple] = []
+        for n in range(len(entries)):
+            ans = answers[n] if n < len(answers) and isinstance(answers[n], dict) else None
+            if ans is None:
+                out.append(("event", "no answer for it"))
+            elif "error" in ans:
+                status = int(ans.get("status") or 500)
+                out.append((_status_kind(status), f"HTTP {status} {_reason(ans['error'])}".rstrip()))
+            else:
+                hits = (ans.get("hits") or {}).get("hits") or []
+                out.append(("hit", (hits[0]["_index"], hits[0]["_id"])) if hits else ("wait", ""))
+        return out
 
     def _delay(self, attempt: int) -> float:
         return self.retry_delays_s[min(attempt, len(self.retry_delays_s) - 1)]
@@ -292,38 +394,22 @@ class WazuhIndexerSink:
             self._recovered_at = self._clock()
         self._failures, self._paused_until, self._down_reason = 0, 0.0, None
 
-    def _send(self, record: dict, age_s: float = 0.0) -> None:
+    def _send(self, record: dict) -> None:
+        """Separate-index mode: one judgment document."""
         eid = str(record["event_id"])
-        if self.write_to_alert:
-            body = {"query": _alert_query(eid),
-                    "script": {"lang": "painless", "source": _UPDATE_SCRIPT, "params": {"ai": ai_fields(record)}}}
-            day = target_indices(self.index_pattern, record.get("alert_time")) if self._narrow else self.index_pattern
-            if self._update_by_query(day, body):
-                return
-            # Index names may not end in the day (another pattern, monthly rotation): after a while, look
-            # everywhere, and if the alert is there, stop guessing.
-            if day == self.index_pattern or age_s < self._fallback_after_s:
-                raise _NotIndexedYet
-            if not self._update_by_query(self.index_pattern, body):
-                raise _NotIndexedYet
-            self._narrow = False
-            log.warning("%s: event %s was not in its day index (%s); searching all of %s from now on",
-                        self.name, eid, day, self.index_pattern)
+        body = {"event_id": eid, "source": record.get("source"), "rule_id": record.get("rule_id"),
+                "ai": ai_fields(record)}
+        doc_id = quote(f"{record.get('source')}:{eid}", safe="")
+        self._request("PUT", f"/{self.judgment_index}/_doc/{doc_id}", body)
+
+    def _request(self, method: str, path: str, body: dict | list[dict]) -> dict:
+        """A dict is sent as JSON, a list as NDJSON (one object per line, for _msearch and _bulk)."""
+        if isinstance(body, list):
+            data, ctype = "".join(json.dumps(x) + "\n" for x in body), "application/x-ndjson"
         else:
-            body = {"event_id": eid, "source": record.get("source"), "rule_id": record.get("rule_id"),
-                    "ai": ai_fields(record)}
-            doc_id = quote(f"{record.get('source')}:{eid}", safe="")
-            self._request("PUT", f"/{self.judgment_index}/_doc/{doc_id}", body)
-
-    def _update_by_query(self, indices: str, body: dict) -> bool:
-        # A daily index may not exist yet just after midnight: that must not be an error.
-        path = (f"/{indices}/_update_by_query?conflicts=proceed&refresh=false"
-                "&ignore_unavailable=true&allow_no_indices=true")
-        return self._request("POST", path, body).get("updated", 0) >= 1
-
-    def _request(self, method: str, path: str, body: dict) -> dict:
-        req = urllib.request.Request(self.url + path, data=json.dumps(body).encode("utf-8"), method=method,
-                                     headers={"Content-Type": "application/json", "Authorization": self._auth})
+            data, ctype = json.dumps(body), "application/json"
+        req = urllib.request.Request(self.url + path, data=data.encode("utf-8"), method=method,
+                                     headers={"Content-Type": ctype, "Authorization": self._auth})
         with self._opener.open(req, timeout=self.timeout_s) as resp:
             raw = resp.read()
         return json.loads(raw) if raw else {}

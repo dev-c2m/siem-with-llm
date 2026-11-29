@@ -14,29 +14,57 @@ REC = {"event_id": "1793610025.112971", "source": "wazuh", "rule_id": "31103", "
 
 
 class FakeIndexer:
-    """Minimal OpenSearch stand-in: records requests, answers with queued statuses and update counts."""
+    """Minimal OpenSearch stand-in for _msearch, _bulk and _doc PUTs.
+
+    status: queued HTTP statuses for whole requests (200 when empty); errors: bodies for non-2xx answers.
+    found: queued 1/0 per _msearch item, whether the alert is indexed (1 when empty).
+    item_errors: queued (status, error) per _msearch item, used before `found` while not empty.
+    item_status / item_errors_bulk: queued status and error per _bulk item (200 when empty).
+    on_request: called as each request arrives.
+    """
 
     def __init__(self):
         self.requests = []
         self.status = []
-        self.updated = []
-        self.errors = []  # response bodies for non-2xx answers
+        self.errors = []
+        self.found = []
+        self.item_errors = []
+        self.item_status = []
+        self.bulk_errors = []
+        self.on_request = None
         me = self
 
         class Handler(BaseHTTPRequestHandler):
             def _any(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8")
+                ndjson = "ndjson" in self.headers.get("Content-Type", "")
+                lines = [json.loads(x) for x in raw.splitlines() if x.strip()] if ndjson else None
                 me.requests.append({"method": self.command, "path": self.path, "headers": dict(self.headers.items()),
-                                    "json": json.loads(body) if body else None})
+                                    "json": json.loads(raw) if raw and not ndjson else None, "ndjson": lines})
+                if me.on_request:
+                    me.on_request()
                 status = me.status.pop(0) if me.status else 200
-                out = json.dumps({"updated": me.updated.pop(0) if me.updated else 1, "result": "created"}).encode()
-                if status >= 300 and me.errors:
-                    out = json.dumps(me.errors.pop(0)).encode()
+                if status >= 300:
+                    out = me.errors.pop(0) if me.errors else {"error": "failed"}
+                elif self.path.startswith("/_msearch"):
+                    out = {"responses": [me._search_item(h, n) for n, h in enumerate(lines[0::2])]}
+                elif self.path.startswith("/_bulk"):
+                    items = []
+                    for head in lines[0::2]:
+                        st = me.item_status.pop(0) if me.item_status else 200
+                        item = dict(head["update"], status=st)
+                        if st >= 300:
+                            item["error"] = me.bulk_errors.pop(0) if me.bulk_errors else {"type": "x", "reason": "y"}
+                        items.append({"update": item})
+                    out = {"errors": any(i["update"]["status"] >= 300 for i in items), "items": items}
+                else:
+                    out = {"result": "created"}
+                body = json.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(out)
+                self.wfile.write(body)
 
             do_POST = do_PUT = _any
 
@@ -46,6 +74,22 @@ class FakeIndexer:
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def _search_item(self, head, n):
+        if self.item_errors:
+            st, err = self.item_errors.pop(0)
+            return {"error": err, "status": st}
+        if not (self.found.pop(0) if self.found else 1):
+            return {"hits": {"hits": []}}
+        index = head["index"].split(",")[0]
+        index = index.replace("*", "2026.11.18")
+        return {"hits": {"hits": [{"_index": index, "_id": f"doc{len(self.requests)}-{n}"}]}}
+
+    def searches(self):
+        return [r for r in self.requests if r["path"].startswith("/_msearch")]
+
+    def bulks(self):
+        return [r for r in self.requests if r["path"].startswith("/_bulk")]
 
 
 class Clock:
@@ -81,35 +125,133 @@ def test_ai_fields_drop_identity_keys():
         "verdict", "confidence", "ai_action", "risk_score", "mode", "probs", "model", "judged_at"}
 
 
-def test_updates_alert_with_ai_only(indexer):
+def test_writes_with_msearch_then_bulk(indexer):
     s = sink(indexer)
     s.write(REC)
     assert s.process_due() == 1
-    r = indexer.requests[0]
-    assert r["method"] == "POST" and r["path"].startswith("/wazuh-alerts-4.x-*/_update_by_query?conflicts=proceed")
-    assert r["json"]["query"] == {"term": {"id": "1793610025.112971"}}
-    assert r["json"]["script"]["source"] == "ctx._source.ai = params.ai"
-    assert r["json"]["script"]["params"]["ai"] == ai_fields(REC)
-    assert r["headers"]["Authorization"].startswith("Basic ")
+    search, bulk = indexer.requests
+    assert search["method"] == "POST" and search["path"] == "/_msearch"
+    assert search["headers"]["Content-Type"] == "application/x-ndjson"
+    assert search["ndjson"][0] == {"index": "wazuh-alerts-4.x-*", "ignore_unavailable": True, "allow_no_indices": True}
+    assert search["ndjson"][1] == {"query": {"term": {"id": "1793610025.112971"}}, "size": 1, "_source": False}
+    assert bulk["path"] == "/_bulk?refresh=false"
+    assert bulk["ndjson"][0] == {"update": {"_index": "wazuh-alerts-4.x-2026.11.18", "_id": "doc1-0",
+                                            "retry_on_conflict": 3}}
+    assert bulk["ndjson"][1] == {"script": {"lang": "painless", "source": "ctx._source.ai = params.ai",
+                                            "params": {"ai": ai_fields(REC)}}}
+    assert all(r["headers"]["Authorization"].startswith("Basic ") for r in indexer.requests)
+    assert not any("_update_by_query" in r["path"] for r in indexer.requests)
     assert s.name == f"wazuh_indexer:127.0.0.1:{indexer.srv.server_address[1]}"
 
 
+def test_batch_writes_indexed_and_waits_for_the_rest(indexer, clock):
+    indexer.found = [1, 0, 1]
+    s = sink(indexer, clock=clock)
+    for i in range(3):
+        s.write(dict(REC, event_id=f"e{i}"))
+    assert s.process_due() == 2 and s.pending == 1
+    assert len(indexer.bulks()[0]["ndjson"]) == 4
+    clock.advance(2.1)
+    assert s.process_due() == 1 and s.pending == 0
+    assert indexer.searches()[-1]["ndjson"][1]["query"] == {"term": {"id": "e1"}}
+
+
+def test_large_backlog_is_written_in_batches_of_200(indexer):
+    s = sink(indexer)
+    for i in range(450):
+        s.write(dict(REC, event_id=f"e{i}"))
+    assert s.process_due() == 450 and s.pending == 0
+    assert [len(r["ndjson"]) // 2 for r in indexer.searches()] == [200, 200, 50]
+    assert [len(r["ndjson"]) // 2 for r in indexer.bulks()] == [200, 200, 50]
+
+
+def test_bulk_item_429_pauses_and_keeps_only_failed(indexer, clock, caplog):
+    caplog.set_level(logging.WARNING)
+    indexer.item_status = [200, 429, 200]
+    s = sink(indexer, clock=clock)
+    for i in range(3):
+        s.write(dict(REC, event_id=f"e{i}"))
+    assert s.process_due() == 2 and s.pending == 1
+    assert s.problem() == "wazuh_indexer output failing" and "HTTP 429" in caplog.text
+    n = len(indexer.requests)
+    clock.advance(1.0)
+    assert s.process_due() == 0 and len(indexer.requests) == n  # paused
+    clock.advance(1.1)
+    assert s.process_due() == 1 and s.pending == 0
+    assert indexer.searches()[-1]["ndjson"][1]["query"] == {"term": {"id": "e1"}}
+
+
+def test_a_full_pass_stops_at_the_first_indexer_wide_failure(indexer, clock):
+    indexer.item_status = [429] + [200] * 199
+    s = sink(indexer, clock=clock)
+    for i in range(450):
+        s.write(dict(REC, event_id=f"e{i}"))
+    assert s.process_due() == 199 and s.pending == 251
+    assert len(indexer.searches()) == 1 and len(indexer.bulks()) == 1
+
+
+def test_missing_permission_is_indexer_wide_with_reason(indexer, clock, caplog):
+    caplog.set_level(logging.DEBUG)
+    indexer.status = [403]
+    indexer.errors = [{"error": {"root_cause": [{
+        "type": "security_exception",
+        "reason": "no permissions for [indices:data/read/msearch] and User [name=svc]"}]}, "status": 403}]
+    s = sink(indexer, clock=clock, password="-".join(["s3cret", "value"]))
+    s.write(REC)
+    assert s.process_due() == 0 and s.pending == 1 and s.problem() == "wazuh_indexer output failing"
+    assert "no permissions for [indices:data/read/msearch]" in caplog.text
+    assert "s3cret" not in caplog.text and "Basic" not in caplog.text
+
+
+def test_msearch_item_error_affects_only_that_judgment(indexer, clock, caplog):
+    caplog.set_level(logging.WARNING)
+    indexer.item_errors = [(400, {"root_cause": [{"type": "query_shard_exception", "reason": "bad query"}]})]
+    s = sink(indexer, clock=clock)
+    s.write(dict(REC, event_id="e0"))
+    s.write(dict(REC, event_id="e1"))
+    assert s.process_due() == 1 and s.pending == 1 and s.problem() is None
+    assert "query_shard_exception: bad query" in caplog.text and "e0" in caplog.text
+    clock.advance(2.1)
+    assert s.process_due() == 1 and s.pending == 0
+
+
+def test_msearch_item_429_pauses_after_writing_what_was_found(indexer, clock):
+    indexer.item_errors = [(429, {"type": "rejected_execution_exception", "reason": "too many"})]
+    s = sink(indexer, clock=clock)
+    for i in range(3):
+        s.write(dict(REC, event_id=f"e{i}"))
+    assert s.process_due() == 2 and s.pending == 1 and s.problem() == "wazuh_indexer output failing"
+    assert len(indexer.bulks()[0]["ndjson"]) == 4
+    clock.advance(2.1)
+    assert s.process_due() == 1 and s.pending == 0 and s.problem() is None
+
+
+def test_bulk_404_waits_like_not_indexed(indexer, clock, caplog):
+    caplog.set_level(logging.WARNING)
+    indexer.item_status = [404]
+    s = sink(indexer, clock=clock)
+    s.write(REC)
+    assert s.process_due() == 0 and s.pending == 1 and caplog.text == ""
+    clock.advance(2.1)
+    assert s.process_due() == 1
+
+
 def test_retries_until_indexed(indexer, clock):
-    indexer.updated = [0, 0, 1]
+    indexer.found = [0, 0, 1]
     s = sink(indexer, clock=clock)
     s.write(REC)
     assert s.process_due() == 0
     clock.advance(1.9)
-    assert s.process_due() == 0 and len(indexer.requests) == 1
+    assert s.process_due() == 0 and len(indexer.searches()) == 1
     clock.advance(0.2)
-    assert s.process_due() == 0 and len(indexer.requests) == 2
+    assert s.process_due() == 0 and len(indexer.searches()) == 2
     clock.advance(5.0)
-    assert s.process_due() == 1 and len(indexer.requests) == 3 and s.pending == 0
+    assert s.process_due() == 1 and len(indexer.searches()) == 3 and s.pending == 0
 
 
 def test_gives_up_after_max_wait(indexer, clock, caplog):
     caplog.set_level(logging.WARNING)
-    indexer.updated = [0] * 100
+    indexer.found = [0] * 100
     s = sink(indexer, clock=clock, max_wait_s=30)
     s.write(REC)
     for _ in range(20):
@@ -158,11 +300,11 @@ def test_background_thread_delivers(indexer):
     s = WazuhIndexerSink(indexer.url, "svc", "pw", poll_s=0.05)
     s.write(REC)
     for _ in range(100):
-        if indexer.requests:
+        if indexer.bulks():
             break
         threading.Event().wait(0.02)
     s.close()
-    assert len(indexer.requests) == 1
+    assert len(indexer.searches()) == 1 and len(indexer.bulks()) == 1
 
 
 def test_tls_context_accepts_wazuh_default_ca():
@@ -190,17 +332,28 @@ def test_error_reason_is_logged(indexer, clock, caplog):
     assert "indices:data/write/bulk" in caplog.text and "outer" not in caplog.text
 
 
-def test_update_by_query_failure_reason_is_logged(indexer, clock, caplog):
-    # _update_by_query reports per-document failures in "failures", with the failure's status code.
+def test_bulk_item_failure_reason_is_logged(indexer, clock, caplog):
     caplog.set_level(logging.WARNING)
-    indexer.status = [403]
-    indexer.errors = [{"took": 3, "updated": 0, "failures": [
-        {"index": "wazuh-alerts-4.x-2026.11.18", "id": "x", "status": 403,
-         "cause": {"type": "security_exception", "reason": "no permissions for [indices:data/write/index]"}}]}]
+    indexer.item_status = [403]
+    indexer.bulk_errors = [{"type": "security_exception", "reason": "no permissions for [indices:data/write/update]"}]
     s = sink(indexer, clock=clock)
     s.write(REC)
     s.process_due()
-    assert "security_exception" in caplog.text and "indices:data/write/index" in caplog.text
+    assert "HTTP 403" in caplog.text and "security_exception" in caplog.text
+    assert "indices:data/write/update" in caplog.text and s.problem() == "wazuh_indexer output failing"
+
+
+def test_bulk_item_conflict_is_retried_for_that_judgment(indexer, clock, caplog):
+    caplog.set_level(logging.WARNING)
+    indexer.item_status = [409, 200]
+    indexer.bulk_errors = [{"type": "version_conflict_engine_exception", "reason": "conflict"}]
+    s = sink(indexer, clock=clock)
+    s.write(dict(REC, event_id="e0"))
+    s.write(dict(REC, event_id="e1"))
+    assert s.process_due() == 1 and s.pending == 1 and s.problem() is None
+    assert "version_conflict_engine_exception" in caplog.text
+    clock.advance(2.1)
+    assert s.process_due() == 1
 
 
 def test_unexpected_error_keeps_the_pass_queued(indexer, clock):
@@ -220,17 +373,10 @@ def test_unexpected_error_keeps_the_pass_queued(indexer, clock):
 
 def test_bad_record_does_not_lose_the_others(indexer, clock):
     s = sink(indexer, clock=clock)
-    s.write(dict(REC, event_id="bad"))
+    s.write(dict(REC, event_id="bad", confidence=object()))  # not JSON-serializable
     s.write(REC)
-    real = s._send
-
-    def send(record, age_s=0.0):
-        if record["event_id"] == "bad":
-            raise TypeError("unexpected value")
-        real(record, age_s)
-
-    s._send = send
     assert s.process_due() == 1 and s.pending == 1
+    assert len(indexer.bulks()[0]["ndjson"]) == 2
 
 
 def test_indexer_wide_failure_pauses_and_logs_once(indexer, clock, caplog):
@@ -271,7 +417,7 @@ def test_unreachable_indexer_costs_one_timeout_per_pass(clock):
 
 def test_give_ups_are_one_line(indexer, clock, caplog):
     caplog.set_level(logging.WARNING)
-    indexer.updated = [0] * 100
+    indexer.found = [0] * 100
     s = sink(indexer, clock=clock, max_wait_s=30)
     for i in range(5):
         s.write(dict(REC, event_id=f"e{i}"))
@@ -285,7 +431,7 @@ def test_only_configured_sources_are_written(indexer):
     s = sink(indexer, sources={"wazuh"})
     s.write(dict(REC, source="generic"))
     s.write(REC)
-    assert s.pending == 1 and s.process_due() == 1 and len(indexer.requests) == 1
+    assert s.pending == 1 and s.process_due() == 1 and len(indexer.bulks()[0]["ndjson"]) == 2
 
 
 def test_day_indices_use_utc_and_previous_day():
@@ -304,50 +450,51 @@ def test_no_alert_time_or_no_wildcard_uses_the_pattern(pattern, alert_time):
     assert target_indices(pattern, alert_time) == pattern
 
 
-def test_update_targets_day_indices_and_ignores_missing_ones(indexer):
+def test_search_targets_day_indices_and_ignores_missing_ones(indexer):
     s = sink(indexer)
     s.write(dict(REC, alert_time="2026-11-17T15:30:00Z"))
     assert s.process_due() == 1
-    req = indexer.requests[0]
-    assert req["path"].startswith("/wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16/_update_by_query?")
-    assert "ignore_unavailable=true" in req["path"] and "allow_no_indices=true" in req["path"]
-    assert "alert_time" not in req["json"]["script"]["params"]["ai"]
+    head = indexer.searches()[0]["ndjson"][0]
+    assert head == {"index": "wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16",
+                    "ignore_unavailable": True, "allow_no_indices": True}
+    assert indexer.bulks()[0]["ndjson"][0]["update"]["_index"] == "wazuh-alerts-4.x-2026.11.17"
+    assert "alert_time" not in indexer.bulks()[0]["ndjson"][1]["script"]["params"]["ai"]
 
 
 def test_indices_not_named_by_day_fall_back_to_the_pattern(indexer, clock, caplog):
     # "wazuh-alerts-*" or a monthly index name: the guessed day indices never hold the alert
     caplog.set_level(logging.WARNING)
-    indexer.updated = [0, 0, 1, 1]
+    indexer.found = [0, 0, 1, 1]
     s = sink(indexer, clock=clock, index_pattern="wazuh-alerts-*")
     s.write(dict(REC, alert_time="2026-11-17T15:30:00Z"))
     assert s.process_due() == 0
     clock.advance(61)
     assert s.process_due() == 1
-    paths = [r["path"].split("/_update_by_query")[0] for r in indexer.requests]
-    assert paths == ["/wazuh-alerts-2026.11.17,wazuh-alerts-2026.11.16"] * 2 + ["/wazuh-alerts-*"]
+    targets = [r["ndjson"][0]["index"] for r in indexer.searches()]
+    assert targets == ["wazuh-alerts-2026.11.17,wazuh-alerts-2026.11.16"] * 2 + ["wazuh-alerts-*"]
     assert "day index" in caplog.text
     s.write(dict(REC, event_id="2", alert_time="2026-11-17T15:30:00Z"))
     assert s.process_due() == 1
-    assert indexer.requests[-1]["path"].startswith("/wazuh-alerts-*/_update_by_query?")
+    assert indexer.searches()[-1]["ndjson"][0]["index"] == "wazuh-alerts-*"
 
 
 def test_late_alert_in_its_day_index_keeps_narrowing(indexer, clock):
-    indexer.updated = [0, 1, 1]
+    indexer.found = [0, 1, 1]
     s = sink(indexer, clock=clock)
     s.write(dict(REC, alert_time="2026-11-17T15:30:00Z"))
     s.process_due()
     clock.advance(61)
-    assert s.process_due() == 1 and len(indexer.requests) == 2
+    assert s.process_due() == 1 and len(indexer.searches()) == 2
     s.write(dict(REC, event_id="2", alert_time="2026-11-17T15:30:00Z"))
     s.process_due()
-    assert indexer.requests[-1]["path"].startswith("/wazuh-alerts-4.x-2026.11.17,")
+    assert indexer.searches()[-1]["ndjson"][0]["index"].startswith("wazuh-alerts-4.x-2026.11.17,")
 
 
 def test_scoped_event_id_matches_id_and_manager(indexer):
     s = sink(indexer)
     s.write(dict(REC, event_id="1793610025.112971@node-2"))
     assert s.process_due() == 1
-    assert indexer.requests[0]["json"]["query"] == {"bool": {"filter": [
+    assert indexer.searches()[0]["ndjson"][1]["query"] == {"bool": {"filter": [
         {"term": {"id": "1793610025.112971"}}, {"term": {"manager.name": "node-2"}}]}}
 
 
@@ -387,7 +534,7 @@ def test_after_an_outage_alerts_get_a_new_wait_window(indexer, clock):
     s.write(REC)
     _outage(indexer, clock, s, 40)
     clock.advance(60)
-    indexer.updated = [0] * 100  # the alert is not indexed yet: Wazuh catches up after the outage too
+    indexer.found = [0] * 100  # the alert is not indexed yet: Wazuh catches up after the outage too
     s.process_due()
     assert s.pending == 1  # not given up right away
     for _ in range(15):
@@ -421,7 +568,7 @@ def test_sources_of_another_sink_are_not_loaded(indexer, tmp_path):
 
 def test_stats_count_waiting_dropped_and_given_up(indexer, clock):
     s = sink(indexer, clock=clock, max_pending=2, max_wait_s=5)
-    indexer.updated = [0] * 100
+    indexer.found = [0] * 100
     for i in range(3):
         s.write(dict(REC, event_id=f"e{i}"))
     st = s.stats()
