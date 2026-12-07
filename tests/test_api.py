@@ -273,3 +273,20 @@ def test_ingest_accepts_an_alert_time_out_of_range(tmp_path):
     st, out = call(app, "POST", "/v1/events/generic",
                    [dict(EV, id="far", timestamp="0001-01-01T00:00:00+09:00"), dict(EV, id="ok")])
     assert st == 202 and out["accepted"] == 2
+
+
+def _queued_level(s, event_id):
+    return s._query("SELECT level FROM events WHERE event_id = ?", (event_id,))[0][0]
+
+
+def test_level_is_queued(tmp_path):
+    app, s, _ = make(tmp_path)
+    call(app, "POST", "/v1/events/generic", [dict(EV, level=12), dict(EV, id="e2", level="7.0"), dict(EV, id="e3")])
+    assert [_queued_level(s, e) for e in ("e1", "e2", "e3")] == [12, 7, None]
+
+
+def test_out_of_range_level_is_queued_as_unknown(tmp_path):
+    app, s, _ = make(tmp_path)
+    st, out = call(app, "POST", "/v1/events/generic", dict(EV, level=1e30))
+    assert st == 202 and out["accepted"] == 1
+    assert _queued_level(s, "e1") is None

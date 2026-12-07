@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS events (
     status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done')),
     src_ip TEXT,
     alert_ts TEXT,
+    level INTEGER,
     UNIQUE (source, event_id)
 );
 CREATE INDEX IF NOT EXISTS events_status ON events (status, received_at, row_id);
@@ -90,8 +91,26 @@ CREATE INDEX IF NOT EXISTS events_src ON events (src_ip, alert_ts);
 CREATE INDEX IF NOT EXISTS events_src_done ON events (received_at) WHERE status = 'done' AND src_ip IS NOT NULL;
 """
 
-SCHEMA_VERSION = 3  # PRAGMA user_version; 0 is a database from before versions existed
+SCHEMA_VERSION = 4  # PRAGMA user_version; 0 is a database from before versions existed
 PRUNE_CHUNK = 10000  # rows per transaction, so ingest is never blocked for long
+_LEVEL_MIN, _LEVEL_MAX = -(2**31), 2**31 - 1  # a rule level outside this is kept as unknown
+_UNKNOWN_LEVEL = _LEVEL_MIN - 1  # sorts below every known level
+
+# Under backlog: higher rule levels first; within a level, each source IP takes turns (its newest alert,
+# then every other IP's newest, then its second newest, ...), so one noisy source cannot fill the batch.
+# Alerts without an IP each have a turn of their own.
+_CLAIM_NEXT = f"""
+WITH ranked AS (
+    SELECT row_id, level, received_at,
+           ROW_NUMBER() OVER (PARTITION BY level, COALESCE(src_ip, 'row:' || row_id)
+                              ORDER BY received_at DESC, row_id DESC) AS turn
+    FROM events WHERE status = 'pending' AND received_at >= ?
+)
+SELECT e.row_id, e.source, e.event_id, e.rule_id, e.raw, e.received_at
+FROM ranked r JOIN events e ON e.row_id = r.row_id
+ORDER BY COALESCE(r.level, {_UNKNOWN_LEVEL}) DESC, r.turn, r.received_at DESC, r.row_id DESC
+LIMIT ?
+"""
 
 
 ANY_VERSION = object()  # labeled_pairs: judgments of every judge_version
@@ -174,9 +193,10 @@ class Store:
             if "judge_version" not in cols:  # schema 1
                 self._db.execute("ALTER TABLE judgments ADD COLUMN judge_version TEXT")
             event_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(events)")}
-            for col in ("src_ip", "alert_ts"):  # schema 2
+            for col, kind in (("src_ip", "TEXT"), ("alert_ts", "TEXT"),  # schema 2
+                              ("level", "INTEGER")):  # schema 3
                 if col not in event_cols:
-                    self._db.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT")
+                    self._db.execute(f"ALTER TABLE events ADD COLUMN {col} {kind}")
             self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except BaseException:
             self._db.execute("ROLLBACK")
@@ -203,9 +223,11 @@ class Store:
             return self._db.execute(sql, args).fetchall()
 
     def enqueue(self, source: str, event_id: str, rule_id: str, raw: dict, received_at: datetime,
-                src_ip: str | None = None, alert_ts: datetime | None = None) -> bool:
+                src_ip: str | None = None, alert_ts: datetime | None = None, level: int | None = None) -> bool:
         """Queues an event once. src_ip and the alert's time (received_at if unknown) are kept for
-        src_alert_count."""
+        src_alert_count; src_ip and the rule level also set its place in claim_next."""
+        if not isinstance(level, int) or isinstance(level, bool) or not _LEVEL_MIN <= level <= _LEVEL_MAX:
+            level = None  # e.g. a generic source sending "level": 1e30
         try:
             when = _ts(_utc(alert_ts or received_at))
         except OverflowError:  # an alert time near year 1 or 9999 cannot be moved to UTC
@@ -222,17 +244,15 @@ class Store:
                 return False
             cur = db.execute(
                 "INSERT OR IGNORE INTO events (source, event_id, rule_id, raw, received_at, status, src_ip, "
-                "alert_ts) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+                "alert_ts, level) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
                 # ASCII JSON: a lone surrogate in an attacker value cannot break the insert.
-                (source, event_id, rule_id, json.dumps(raw), _ts(received_at), src_ip, when))
+                (source, event_id, rule_id, json.dumps(raw), _ts(received_at), src_ip, when, level))
             return cur.rowcount == 1
         return self._tx(run)
 
-    def _claim(self, where: str, args: tuple, order: str, limit: int) -> list[QueuedEvent]:
+    def _claim(self, sql: str, args: tuple) -> list[QueuedEvent]:
         def run(db):
-            rows = db.execute(
-                "SELECT row_id, source, event_id, rule_id, raw, received_at FROM events "
-                f"WHERE status = 'pending' {where} ORDER BY {order} LIMIT ?", (*args, limit)).fetchall()
+            rows = db.execute(sql, args).fetchall()
             if rows:
                 db.executemany("UPDATE events SET status = 'processing' WHERE row_id = ?",
                                [(r["row_id"],) for r in rows])
@@ -241,13 +261,16 @@ class Store:
                                 datetime.fromisoformat(r["received_at"])) for r in rows]
         return self._tx(run)
 
-    def claim_batch(self, limit: int, newest_first: bool = False) -> list[QueuedEvent]:
-        order = "received_at DESC, row_id DESC" if newest_first else "received_at, row_id"
-        return self._claim("", (), order, limit)
+    def claim_next(self, limit: int, received_after: datetime | None = None) -> list[QueuedEvent]:
+        """The pending events to judge next (received at or after received_after), in the order of
+        _CLAIM_NEXT."""
+        return self._claim(_CLAIM_NEXT, (_ts(received_after) if received_after else "", limit))
 
     def claim_stale(self, cutoff: datetime, limit: int) -> list[QueuedEvent]:
         """Pending events received before cutoff; they are recorded as unjudged without the LLM."""
-        return self._claim("AND received_at < ?", (_ts(cutoff),), "received_at, row_id", limit)
+        return self._claim("SELECT row_id, source, event_id, rule_id, raw, received_at FROM events "
+                           "WHERE status = 'pending' AND received_at < ? ORDER BY received_at, row_id LIMIT ?",
+                           (_ts(cutoff), limit))
 
     def release(self, row_ids: list[int]) -> None:
         if row_ids:

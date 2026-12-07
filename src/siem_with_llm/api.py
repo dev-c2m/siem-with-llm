@@ -195,7 +195,7 @@ class ServiceApp:
                 rejected.append({"index": i, "error": "invalid unicode (lone surrogate) in event_id or rule_id"})
                 continue
             if self.store.enqueue(source, alert.event_id, alert.rule_id, raw, received_at,
-                                  src_ip=alert.src_ip, alert_ts=alert.timestamp):
+                                  src_ip=alert.src_ip, alert_ts=alert.timestamp, level=alert.level):
                 accepted += 1
             else:
                 duplicates += 1

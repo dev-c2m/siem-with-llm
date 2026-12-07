@@ -23,30 +23,92 @@ def test_enqueue_is_idempotent(tmp_path):
     assert s.pending_count() == 2
 
 
-def test_claim_batch_oldest_first_and_exclusive(tmp_path):
+def test_claim_next_is_exclusive(tmp_path):
     s = Store(tmp_path / "s.db")
     for i in (2, 0, 1):
         s.enqueue("generic", f"e{i}", "1", {"id": f"e{i}"}, T0 + timedelta(seconds=i))
-    b = s.claim_batch(2)
-    assert [q.event_id for q in b] == ["e0", "e1"] and b[0].raw == {"id": "e0"} and b[0].received_at == T0
-    assert [q.event_id for q in s.claim_batch(5)] == ["e2"] and s.claim_batch(5) == []
+    b = s.claim_next(2)
+    assert [q.event_id for q in b] == ["e2", "e1"] and b[0].raw == {"id": "e2"}
+    assert b[0].received_at == T0 + timedelta(seconds=2)
+    assert [q.event_id for q in s.claim_next(5)] == ["e0"] and s.claim_next(5) == []
     assert s.pending_count() == 3
+    s.release([b[0].row_id])
+    assert [q.event_id for q in s.claim_next(5)] == ["e2"]
+
+
+def put(s, eid, sec, ip=None, level=None):
+    s.enqueue("generic", eid, "1", {"id": eid}, T0 + timedelta(seconds=sec), src_ip=ip, level=level)
+
+
+def test_claim_next_puts_higher_level_first(tmp_path):
+    s = Store(tmp_path / "s.db")
+    put(s, "low-new", 5, "203.0.113.10", 6)
+    put(s, "high-old", 0, "198.51.100.1", 12)
+    assert [q.event_id for q in s.claim_next(2)] == ["high-old", "low-new"]
+
+
+def test_claim_next_takes_turns_between_source_ips(tmp_path):
+    s = Store(tmp_path / "s.db")
+    for i in range(5):
+        put(s, f"s{i}", i, "203.0.113.10", 6)
+    put(s, "o1", 1, "198.51.100.1", 6)
+    put(s, "o2", 2, "198.51.100.2", 6)
+    # the first turn of every IP, newest first; then the scanner's second turn
+    assert [q.event_id for q in s.claim_next(4)] == ["s4", "o2", "o1", "s3"]
+
+
+def test_claim_next_unknown_level_last_and_no_ip_alone(tmp_path):
+    s = Store(tmp_path / "s.db")
+    put(s, "n1", 1)
+    put(s, "n2", 2)
+    put(s, "lv0", 0, "198.51.100.1", 0)
+    put(s, "neg", 0, "198.51.100.2", -5)
+    # alerts without an IP do not share one turn; an unknown level is below every known one
+    assert [q.event_id for q in s.claim_next(4)] == ["lv0", "neg", "n2", "n1"]
+
+
+def test_claim_next_skips_events_older_than_received_after(tmp_path):
+    s = Store(tmp_path / "s.db")
+    put(s, "old", 0, "198.51.100.1", 15)
+    put(s, "new", 10, "198.51.100.1", 3)
+    assert [q.event_id for q in s.claim_next(5, received_after=T0 + timedelta(seconds=5))] == ["new"]
+    assert [q.event_id for q in s.claim_stale(T0 + timedelta(seconds=5), 5)] == ["old"]
+
+
+@pytest.mark.parametrize("level", [10**30, -(2**40), 2**31, -(2**31) - 1])
+def test_out_of_range_level_is_stored_as_unknown(tmp_path, level):
+    s = Store(tmp_path / "s.db")
+    put(s, "big", 1, "198.51.100.1", level)
+    put(s, "zero", 0, "198.51.100.2", 0)
+    assert [q.event_id for q in s.claim_next(2)] == ["zero", "big"]
+    s.close()
+    con = sqlite3.connect(tmp_path / "s.db")
+    assert con.execute("SELECT level FROM events WHERE event_id = 'big'").fetchone() == (None,)
+    con.close()
+
+
+def test_level_at_the_edges_is_kept(tmp_path):
+    s = Store(tmp_path / "s.db")
+    put(s, "min", 0, "198.51.100.1", -(2**31))
+    put(s, "max", 0, "198.51.100.2", 2**31 - 1)
+    put(s, "none", 1, "198.51.100.3")
+    assert [q.event_id for q in s.claim_next(3)] == ["max", "min", "none"]
 
 
 def test_reset_processing_after_crash(tmp_path):
     p = tmp_path / "s.db"
     s = Store(p)
     s.enqueue("generic", "e1", "1", {"id": "e1"}, T0)
-    s.claim_batch(1)
+    s.claim_next(1)
     s.close()
     s2 = Store(p)
-    assert s2.reset_processing() == 1 and [q.event_id for q in s2.claim_batch(1)] == ["e1"]
+    assert s2.reset_processing() == 1 and [q.event_id for q in s2.claim_next(1)] == ["e1"]
 
 
 def test_save_judgment_marks_done_and_clears_raw(tmp_path):
     s = Store(tmp_path / "s.db")
     s.enqueue("generic", "e1", "1", {"id": "e1"}, T0)
-    s.claim_batch(1)
+    s.claim_next(1)
     s.save_judgment(rec("e1"))
     assert s.pending_count() == 0 and s.get_judgment("generic", "e1") == rec("e1")
     assert s.raw_of("generic", "e1") is None and s.get_judgment("generic", "nope") is None
@@ -59,15 +121,15 @@ def test_claim_newest_first_and_claim_stale(tmp_path):
     for i in (2, 0, 1):
         s.enqueue("generic", f"e{i}", "1", {"id": f"e{i}"}, T0 + timedelta(seconds=i))
     assert [q.event_id for q in s.claim_stale(T0 + timedelta(seconds=1), 10)] == ["e0"]
-    assert [q.event_id for q in s.claim_batch(5, newest_first=True)] == ["e2", "e1"]
+    assert [q.event_id for q in s.claim_next(5)] == ["e2", "e1"]
 
 
 def test_release_returns_rows_to_pending(tmp_path):
     s = Store(tmp_path / "s.db")
     s.enqueue("generic", "e1", "1", {"id": "e1"}, T0)
-    b = s.claim_batch(1)
+    b = s.claim_next(1)
     s.release([b[0].row_id])
-    assert [q.event_id for q in s.claim_batch(1)] == ["e1"]
+    assert [q.event_id for q in s.claim_next(1)] == ["e1"]
 
 
 def test_cleared_raw_is_not_left_in_db_file(tmp_path):
@@ -75,7 +137,7 @@ def test_cleared_raw_is_not_left_in_db_file(tmp_path):
     marker = "SECRET-RAW-MARKER-" * 50
     for i in range(20):
         s.enqueue("generic", f"e{i}", "1", {"id": f"e{i}", "x": marker}, T0)
-    s.claim_batch(20)
+    s.claim_next(20)
     for i in range(20):
         s.save_judgment(rec(f"e{i}"))
     s.close()
@@ -119,7 +181,7 @@ def _user_version(path) -> int:
 
 def test_new_db_gets_schema_version(tmp_path):
     Store(tmp_path / "s.db").close()
-    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 3
+    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 4
 
 
 def test_unversioned_db_is_adopted(tmp_path):
@@ -162,7 +224,7 @@ def test_prune_keeps_labeled_judgments_and_audit(tmp_path):
     old, new = T0 - timedelta(days=40), T0
     for eid, at in (("e1", old), ("e2", old), ("e4", new)):
         s.enqueue("generic", eid, "1", {"id": eid}, at)
-        s.claim_batch(1)
+        s.claim_next(1)
         s.save_judgment(dataclasses.replace(rec(eid), judged_at=at))
     s.enqueue("generic", "e3", "1", {"id": "e3"}, old)  # still pending
     s.upsert_feedback("generic", "e2", "fp", "analyst", old)
@@ -184,7 +246,7 @@ def test_prune_keeps_auto_closed_fp_judgments(tmp_path):
     for eid, mode, verdict in (("closed", "auto_close", "fp"), ("seen", "prioritize", "fp"),
                                ("tp", "auto_close", "tp_failed")):
         s.enqueue("generic", eid, "1", {"id": eid}, old)
-        s.claim_batch(1)
+        s.claim_next(1)
         s.save_judgment(dataclasses.replace(rec(eid), judged_at=old, mode=mode, verdict=verdict))
     assert s.prune(T0 - timedelta(days=30))["judgments"] == 2
     assert s.get_judgment("generic", "closed") is not None
@@ -196,7 +258,7 @@ def test_prune_deletes_in_short_transactions(tmp_path):
     old = T0 - timedelta(days=40)
     for i in range(5):
         s.enqueue("generic", f"e{i}", "1", {"id": i}, old)
-        s.claim_batch(1)
+        s.claim_next(1)
         s.save_judgment(dataclasses.replace(rec(f"e{i}"), judged_at=old))
     calls = []
     real = s._tx
@@ -209,7 +271,7 @@ def test_judged_event_is_not_queued_again_after_its_event_is_pruned(tmp_path):
     s = Store(tmp_path / "s.db")
     old = T0 - timedelta(days=40)
     s.enqueue("generic", "e1", "1", {"id": "e1"}, old)
-    s.claim_batch(1)
+    s.claim_next(1)
     s.save_judgment(dataclasses.replace(rec("e1", verdict="fp"), judged_at=old))
     s.upsert_feedback("generic", "e1", "fp", "analyst", old)
     s.prune(T0 - timedelta(days=30))
@@ -319,14 +381,35 @@ def test_v2_db_gains_src_columns(tmp_path):
     con.commit()
     con.close()
     s = Store(db)
-    assert _user_version(db) == SCHEMA_VERSION == 3
-    assert s.claim_batch(10)[0].event_id == "old"
+    assert _user_version(db) == SCHEMA_VERSION == 4
+    assert s.claim_next(10)[0].event_id == "old"
     assert s.src_alert_count("203.0.113.5", T, 300) == 0
     s.enqueue("wazuh", "new", "1", {}, T, src_ip="203.0.113.5", alert_ts=T)
     assert s.src_alert_count("203.0.113.5", T, 300) == 1
 
 
+def test_schema_3_database_gets_level_and_keeps_pending(tmp_path):
+    db = tmp_path / "s.db"
+    con = sqlite3.connect(db)
+    con.executescript(V0_SCHEMA)
+    con.execute("ALTER TABLE judgments ADD COLUMN alert_time TEXT")
+    con.execute("ALTER TABLE judgments ADD COLUMN judge_version TEXT")
+    con.execute("ALTER TABLE events ADD COLUMN src_ip TEXT")
+    con.execute("ALTER TABLE events ADD COLUMN alert_ts TEXT")
+    for eid, sec in (("a", 0), ("b", 1)):
+        at = (T + timedelta(seconds=sec)).isoformat(timespec="microseconds")
+        con.execute("INSERT INTO events (source, event_id, rule_id, raw, received_at, status, src_ip, alert_ts) "
+                    "VALUES ('wazuh', ?, '1', '{}', ?, 'pending', '203.0.113.5', ?)", (eid, at, at))
+    con.execute("PRAGMA user_version = 3")
+    con.commit()
+    con.close()
+    s = Store(db)
+    assert _user_version(db) == SCHEMA_VERSION == 4
+    s.enqueue("wazuh", "c", "1", {}, T, src_ip="198.51.100.1", level=3)
+    assert [q.event_id for q in s.claim_next(5)] == ["c", "b", "a"]
+
+
 def test_unencodable_src_ip_is_not_kept(tmp_path):
     s = Store(tmp_path / "s.db")
     assert s.enqueue("wazuh", "a", "1", {}, T, src_ip="203.0.113.5\ud800", alert_ts=T) is True
-    assert s.claim_batch(1)[0].event_id == "a"
+    assert s.claim_next(1)[0].event_id == "a"
