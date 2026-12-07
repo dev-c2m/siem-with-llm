@@ -256,6 +256,34 @@ def test_stale_swept_first_then_newest_first(tmp_path):
         ("old", "unjudged"), ("n2", "tp_failed"), ("n1", "tp_failed")]
 
 
+def put_alert(store, eid, received, ip, level):
+    raw = {"id": eid, "rule_id": "31103", "src_ip": ip, "level": level}
+    store.enqueue("generic", eid, "31103", raw, received, src_ip=ip, level=level)
+
+
+def test_burst_from_one_ip_does_not_bury_other_alerts(tmp_path):
+    sink = ListSink()
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    w.batch_size = 4
+    start = NOW - timedelta(seconds=60)
+    for i in range(1000):
+        put_alert(store, f"scan{i}", start + timedelta(milliseconds=50 * i), "203.0.113.10", 6)
+    put_alert(store, "high", start + timedelta(seconds=1), "198.51.100.1", 12)
+    put_alert(store, "other", start + timedelta(seconds=2), "198.51.100.2", 6)
+    w.process_once()
+    assert [r["event_id"] for r in sink.records] == ["high", "scan999", "other", "scan998"]
+
+
+def test_alerts_past_max_age_are_not_claimed_for_the_llm(tmp_path):
+    sink = ListSink()
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    put_alert(store, "old-high", NOW - timedelta(seconds=601), "198.51.100.1", 15)
+    put_alert(store, "new-low", NOW - timedelta(seconds=5), "198.51.100.2", 3)
+    w.process_once()
+    assert [(r["event_id"], r["verdict"]) for r in sink.records] == [
+        ("old-high", "unjudged"), ("new-low", "tp_failed")]
+
+
 def test_output_uses_configured_labels(tmp_path):
     sink = ListSink()
     store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])

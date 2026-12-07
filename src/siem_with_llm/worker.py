@@ -1,7 +1,8 @@
 """Queue worker: takes events from the ingest queue, judges, saves and emits them.
 
-When the queue backs up, the newest alerts are judged first. Alerts older than max_age_s are recorded
-as unjudged without the LLM: a late verdict on an old alert matters less to the SOC than a fresh one.
+When the queue backs up, higher rule levels are judged first; within a level, source IPs take turns and
+the newest alerts go first, so one noisy source cannot bury the others. Alerts older than max_age_s are
+recorded as unjudged without the LLM: a late verdict on an old alert matters less to the SOC than a fresh one.
 """
 
 from __future__ import annotations
@@ -188,7 +189,7 @@ class Worker:
         cutoff = now - timedelta(seconds=self.max_age_s)
         stale = self.store.claim_stale(cutoff, STALE_SWEEP)
         waiting = self.monotonic() < self._llm_retry_at
-        batch = [] if waiting else self.store.claim_batch(self.batch_size, newest_first=True)
+        batch = [] if waiting else self.store.claim_next(self.batch_size, received_after=cutoff)
         in_flight = {q.row_id for q in stale + batch}
         try:
             for q in stale:
