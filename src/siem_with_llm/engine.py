@@ -13,12 +13,35 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .backends.base import LLMBackend
 from .enrich import Enricher
-from .models import Alert, Judgment, ProbeResult
+from .models import Alert, Enrichment, Judgment, ProbeResult
 from .policy import PolicyConfig, decide, skipped_questions
 from .prompt import RENDER_VERSION, build_messages, render_alert
 from .questions import Question, QuestionPack
 
 _ACTION_ONLY_SETTINGS = frozenset({"auto_close_min_confidence", "review_sample_rate"})
+
+
+@dataclasses.dataclass(frozen=True)
+class PromptPlan:
+    """What the judge asks the LLM about one alert: the rendered alert and the questions, in pack order."""
+
+    alert: Alert
+    enrichment: Enrichment
+    text: str
+    questions: tuple[Question, ...]
+    skipped: tuple[str, ...]  # keys of pack questions not asked, because the policy would ignore them
+
+
+def plan_prompts(alerts: Sequence[Alert], pack: QuestionPack, enricher: Enricher, policy: PolicyConfig,
+                 src_count_for: Callable[[Alert], int] | None = None) -> list[PromptPlan]:
+    plans = []
+    for a in alerts:
+        enr = enricher.enrich(a, src_alert_count=src_count_for(a) if src_count_for else None)
+        skip = skipped_questions(a, policy)
+        plans.append(PromptPlan(alert=a, enrichment=enr, text=render_alert(a, enr),
+                                questions=tuple(q for q in pack.questions if q.key not in skip),
+                                skipped=tuple(q.key for q in pack.questions if q.key in skip)))
+    return plans
 
 
 class Judge:
@@ -62,12 +85,8 @@ class Judge:
 
     def judge(self, alerts: Sequence[Alert], mode_for: Callable[[Alert], str] = lambda a: "observe",
               src_count_for: Callable[[Alert], int] | None = None) -> list[Judgment]:
-        enriched = [(a, self.enricher.enrich(a, src_alert_count=src_count_for(a) if src_count_for else None))
-                    for a in alerts]
-        plans = []
-        for a, enr in enriched:
-            skip = skipped_questions(a, self.policy)
-            plans.append((render_alert(a, enr), [q for q in self.pack.questions if q.key not in skip]))
+        planned = plan_prompts(alerts, self.pack, self.enricher, self.policy, src_count_for)
+        plans = [(p.text, p.questions) for p in planned]
         with ThreadPoolExecutor(max_workers=self.concurrency) as ex:
             if len(plans) >= self.concurrency:
                 # One worker per alert, its questions back to back: the server can reuse that alert's prompt
@@ -80,7 +99,8 @@ class Judge:
                 done = [{k: f.result() for k, f in fs.items()} for fs in per_q]
 
         out: list[Judgment] = []
-        for (alert, enr), results in zip(enriched, done):
+        for p, results in zip(planned, done):
+            alert, enr = p.alert, p.enrichment
             probes = {k: r for k, (r, _, _) in results.items()}
             starts = [s for _, s, _ in results.values()]
             ends = [e for _, _, e in results.values()]

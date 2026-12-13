@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
@@ -68,6 +69,14 @@ def _error_reason(exc: urllib.error.HTTPError) -> str:
         return _reason(json.loads(exc.read(65536)).get("error"))
     except (OSError, ValueError, AttributeError):
         return ""
+
+
+def _check_reason(exc: Exception) -> str:
+    """A failed request for a person to read: OpenSearch's reason, or what went wrong with the connection."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code} {_error_reason(exc)}".rstrip()
+    reason = getattr(exc, "reason", None) or exc
+    return f"{type(exc).__name__}: {reason}"[:200]
 
 
 def _status_kind(status: int) -> str:
@@ -423,17 +432,70 @@ class WazuhIndexerSink:
         doc_id = quote(f"{record.get('source')}:{eid}", safe="")
         self._request("PUT", f"/{self.judgment_index}/_doc/{doc_id}", body)
 
-    def _request(self, method: str, path: str, body: dict | list[dict]) -> dict:
+    def _request(self, method: str, path: str, body: dict | list[dict] | None) -> dict:
         """A dict is sent as JSON, a list as NDJSON (one object per line, for _msearch and _bulk)."""
+        headers = {"Authorization": self._auth}
+        data = None
         if isinstance(body, list):
-            data, ctype = "".join(json.dumps(x) + "\n" for x in body), "application/x-ndjson"
-        else:
-            data, ctype = json.dumps(body), "application/json"
-        req = urllib.request.Request(self.url + path, data=data.encode("utf-8"), method=method,
-                                     headers={"Content-Type": ctype, "Authorization": self._auth})
+            data, headers["Content-Type"] = "".join(json.dumps(x) + "\n" for x in body), "application/x-ndjson"
+        elif body is not None:
+            data, headers["Content-Type"] = json.dumps(body), "application/json"
+        req = urllib.request.Request(self.url + path, data=None if data is None else data.encode("utf-8"),
+                                     method=method, headers=headers)
         with self._opener.open(req, timeout=self.timeout_s) as resp:
             raw = resp.read()
         return json.loads(raw) if raw else {}
+
+    def check_access(self) -> list[tuple[str, str, str]]:
+        """For `siem-with-llm check`: (OK | FAIL | SKIP, "login" | "search" | "write", detail).
+
+        Writes nothing. The write test is the bulk update judgments use, sent to a document id that
+        does not exist in an index that does: a role allowed to write gets "document missing", one
+        that is not gets 403. Without any alert there is no such index to test against, and a bulk
+        request to a missing index could create it, so the test is skipped then.
+        """
+        later = ["search", "write"] if self.write_to_alert else ["write"]
+        try:
+            self._request("GET", "/_plugins/_security/authinfo", None)
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
+                reason = "HTTP 401: wrong username or password"
+            else:
+                reason = _check_reason(exc)
+            return [("FAIL", "login", reason), *[("SKIP", what, "login failed") for what in later]]
+        out = [("OK", "login", "signed in")]
+        if not self.write_to_alert:
+            return out + [("SKIP", "write", f"not tested: it would write a document to {self.judgment_index}")]
+
+        try:
+            answers = self._request("POST", "/_msearch", [
+                {"index": self.index_pattern, "ignore_unavailable": True, "allow_no_indices": True},
+                {"query": {"match_all": {}}, "size": 1, "_source": False}]).get("responses") or [None]
+        except Exception as exc:  # noqa: BLE001
+            return out + [("FAIL", "search", _check_reason(exc)), ("SKIP", "write", "search failed")]
+        ans = answers[0] if isinstance(answers[0], dict) else {"error": None}
+        if "error" in ans:
+            reason = f"HTTP {ans.get('status') or '?'} {_reason(ans['error'])}".rstrip()
+            return out + [("FAIL", "search", reason), ("SKIP", "write", "search failed")]
+        hits = (ans.get("hits") or {}).get("hits") or []
+        if not hits:
+            return out + [("OK", "search", f"{self.index_pattern}: no alerts yet"),
+                          ("SKIP", "write", f"no alert in {self.index_pattern} yet to test against; "
+                                            "run check again after the first alert")]
+        index = hits[0]["_index"]
+        out.append(("OK", "search", f"{self.index_pattern}: found alerts"))
+
+        lines = [{"update": {"_index": index, "_id": f"siem-with-llm-check-{uuid.uuid4().hex}"}},
+                 {"script": {"lang": "painless", "source": "ctx.op = 'noop'"}}]
+        try:
+            items = self._request("POST", "/_bulk?refresh=false", lines).get("items") or [None]
+        except Exception as exc:  # noqa: BLE001
+            return out + [("FAIL", "write", _check_reason(exc))]
+        item = items[0].get("update", {}) if isinstance(items[0], dict) else {}
+        status, err = item.get("status", 0), _reason(item.get("error"))
+        if 200 <= status < 300 or (status == 404 and err.startswith("document_missing_exception")):
+            return out + [("OK", "write", f"may update alerts in {index}")]
+        return out + [("FAIL", "write", f"HTTP {status or '?'} {err}".rstrip())]
 
     def _run(self, poll_s: float) -> None:
         while not self._stop.wait(poll_s):
