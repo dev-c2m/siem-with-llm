@@ -129,3 +129,97 @@ def test_source_and_mapping_together_is_an_error(tmp_path, llm_stub, capsys):
     assert main(["eval", "--config", str(cfg), "--dataset", str(data), "--source", "generic",
                  "--mapping", mapping]) == 2
     assert "not both" in capsys.readouterr().err
+
+
+def _sections(out):
+    """'=== title ===' blocks of `mapping test` output: title -> text up to the next block."""
+    blocks, title = {}, None
+    for line in out.splitlines():
+        if line.startswith("=== ") and line.endswith(" ==="):
+            title = line[4:-4]
+            blocks[title] = []
+        elif title is not None:
+            blocks[title].append(line)
+    return {t: "\n".join(lines) for t, lines in blocks.items()}
+
+
+def _alert_file(tmp_path, *alerts):
+    p = tmp_path / "alert.jsonl"
+    p.write_text("\n".join(json.dumps(a, ensure_ascii=False) for a in alerts) + "\n", encoding="utf-8")
+    return p
+
+
+GENERIC_ALERT = {"id": "m1", "rule_id": "31103", "level": 7, "src_ip": "203.0.113.5", "method": "GET",
+                 "url": "/search?q=' OR 1=1--", "status": 200}
+
+
+def test_mapping_test_shows_fields_and_prompts(tmp_path, capsys):
+    cfg = write_cfg(tmp_path, "http://127.0.0.1:9")
+    assert main(["mapping", "test", "--config", str(cfg), str(_alert_file(tmp_path, GENERIC_ALERT))]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines[0] == "Alert 1 (line 1), mapping generic.yaml, source_siem generic"
+    assert "  event_id        m1" in lines and "  rule_id         31103" in lines
+    assert "  url             /search?q=' OR 1=1--  (untrusted)" in lines
+    assert "  dst             -  (not found: dst)" in lines
+    assert "  log             -  (not in the mapping)" in lines
+    assert "  src_alerts      1  (counted in this file; the service counts its queue)" in lines
+    blocks = _sections(out)
+    assert list(blocks) == ["system", "user, question attack", "user, question success",
+                            "user, question failed", "user, question benign"]
+    assert blocks["user, question attack"].startswith("<alert>\nrule=31103 level=7")
+    assert "\n\nQuestion: " in blocks["user, question attack"]
+
+
+def test_mapping_test_prompts_match_what_the_judge_sends(tmp_path, llm_stub, capsys):
+    from siem_with_llm.questions import load_pack
+
+    cfg = write_cfg(tmp_path, llm_stub.url)
+    alerts = _alert_file(tmp_path, GENERIC_ALERT)
+    assert main(["mapping", "test", "--config", str(cfg), str(alerts)]) == 0
+    blocks = _sections(capsys.readouterr().out)
+    assert llm_stub.requests == []
+    assert main(["judge", "--config", str(cfg), "--input", str(alerts)]) == 0
+    pack = load_pack(ROOT / "question_packs" / "web.yaml")
+    sent = {next(q.key for q in pack.questions if r["messages"][1]["content"].endswith(q.text)): r["messages"]
+            for r in llm_stub.requests}
+    assert set(sent) == {"attack", "success", "failed", "benign"}
+    for key, messages in sent.items():
+        assert messages[0] == {"role": "system", "content": blocks["system"]}
+        assert messages[1] == {"role": "user", "content": blocks[f"user, question {key}"]}
+
+
+def test_mapping_test_blocked_alert_skips_failed(tmp_path, capsys):
+    cfg = write_cfg(tmp_path, "http://127.0.0.1:9")
+    alert = dict(GENERIC_ALERT, device_action="deny")
+    assert main(["mapping", "test", "--config", str(cfg), str(_alert_file(tmp_path, alert))]) == 0
+    out = capsys.readouterr().out
+    assert "  blocked         yes (device_action deny is in policy.blocked_actions); not asked: failed" in out
+    assert "user, question failed" not in _sections(out)
+
+
+def test_mapping_test_wazuh_fixture_with_mapping_flag(tmp_path, capsys):
+    cfg = write_cfg(tmp_path, "http://127.0.0.1:9")
+    fixture = ROOT / "tests" / "fixtures" / "wazuh" / "modsec-audit.json"  # one pretty-printed JSON object
+    assert main(["mapping", "test", "--config", str(cfg), "--mapping", str(ROOT / "mappings" / "wazuh.yaml"),
+                 str(fixture)]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Alert 1 (line 1), mapping wazuh.yaml, source_siem wazuh\n")
+    assert "  event_id        1793610121.211574@wazuh\n" in out
+    assert "  src_ip          192.0.2.10\n" in out
+    assert "  blocked         yes (device_action 403 is in policy.blocked_actions); not asked: failed" in out
+
+
+def test_mapping_test_jsonl_and_mapping_error_line(tmp_path, capsys):
+    cfg = write_cfg(tmp_path, "http://127.0.0.1:9")
+    two = _alert_file(tmp_path, GENERIC_ALERT, dict(GENERIC_ALERT, id="m2"))
+    assert main(["mapping", "test", "--config", str(cfg), str(two)]) == 0
+    out = capsys.readouterr().out
+    assert "Alert 2 (line 2), mapping generic.yaml, source_siem generic" in out
+    assert "  src_alerts      2  (counted in this file; the service counts its queue)" in out
+    bad = _alert_file(tmp_path, GENERIC_ALERT, {"id": "m3"})
+    assert main(["mapping", "test", "--config", str(cfg), str(bad)]) == 2
+    assert "line 2: no rule_id" in capsys.readouterr().err
+    bad.write_text("\n", encoding="utf-8")
+    assert main(["mapping", "test", "--config", str(cfg), str(bad)]) == 2
+    assert "no alerts" in capsys.readouterr().err

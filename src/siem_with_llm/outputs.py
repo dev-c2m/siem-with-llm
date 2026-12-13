@@ -144,7 +144,7 @@ _INDEXER_OPTIONS = ("index_pattern", "write_to_alert", "judgment_index", "ca_cer
                     "max_wait_s", "sources")
 
 
-def _indexer_sink(spec: Mapping, env: Mapping[str, str], store=None) -> OutputSink:
+def indexer_sink(spec: Mapping, env: Mapping[str, str], store=None, start_thread: bool = True) -> OutputSink:
     from .wazuh_indexer import WazuhIndexerSink  # imports this module
 
     var = spec.get("password_env") or INDEXER_PASSWORD_ENV
@@ -152,7 +152,8 @@ def _indexer_sink(spec: Mapping, env: Mapping[str, str], store=None) -> OutputSi
     if not password:
         raise ValueError(f"wazuh_indexer output: set the indexer password in the {var} environment variable")
     options = {k: spec[k] for k in _INDEXER_OPTIONS if k in spec}
-    return WazuhIndexerSink(spec["url"], spec["username"], password, store=store, **options)
+    return WazuhIndexerSink(spec["url"], spec["username"], password, store=store, start_thread=start_thread,
+                            **options)
 
 
 def build_sinks(specs: Sequence[Mapping], env: Mapping[str, str] | None = None, store=None) -> list[OutputSink]:
@@ -167,7 +168,7 @@ def build_sinks(specs: Sequence[Mapping], env: Mapping[str, str] | None = None, 
             elif kind == "syslog":
                 sinks.append(SyslogSink(spec["host"], int(spec.get("port", 514)), spec.get("protocol", "udp")))
             elif kind == "wazuh_indexer":
-                sinks.append(_indexer_sink(spec, env, store))
+                sinks.append(indexer_sink(spec, env, store))
             else:
                 raise ValueError(f"unknown output type: {kind!r} (expected jsonl, syslog or wazuh_indexer)")
     except Exception:

@@ -5,10 +5,11 @@ import time
 from pathlib import Path
 
 from siem_with_llm.backends.fake import FakeBackend
-from siem_with_llm.engine import Judge
+from siem_with_llm.engine import Judge, plan_prompts
 from siem_with_llm.enrich import Enricher
 from siem_with_llm.mapping import load_mapping, normalize
 from siem_with_llm.policy import PolicyConfig
+from siem_with_llm.prompt import render_alert
 from siem_with_llm.questions import load_pack
 
 ROOT = Path(__file__).parents[1]
@@ -176,3 +177,14 @@ def test_given_src_count_is_used_and_not_remembered():
     enr = Enricher([])
     Judge(PACK, FakeBackend(answer), enr, PolicyConfig()).judge(alerts(2), src_count_for=lambda a: 7)
     assert enr.tracked_sources == 0 and prompts and all("src_alerts=7" in p for p in prompts)
+
+
+def test_plan_prompts_skips_failed_for_blocked_alerts():
+    blocked = normalize({"id": "b", "rule_id": "31103", "src_ip": "203.0.113.5", "device_action": "deny"}, MAP)
+    plain = normalize({"id": "p", "rule_id": "31103", "src_ip": "203.0.113.5"}, MAP)
+    plans = plan_prompts([blocked, plain], PACK, Enricher([]), PolicyConfig())
+    assert [p.alert.event_id for p in plans] == ["b", "p"]
+    assert plans[0].skipped == ("failed",) and "failed" not in [q.key for q in plans[0].questions]
+    assert plans[1].skipped == () and [q.key for q in plans[1].questions] == [q.key for q in PACK.questions]
+    assert plans[1].enrichment.src_alert_count == 2
+    assert plans[0].text == render_alert(blocked, plans[0].enrichment)

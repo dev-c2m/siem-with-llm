@@ -5,11 +5,14 @@
   siem-with-llm serve --config config.yaml                           run the service (ingest API + worker)
   siem-with-llm modes list|set|history --config config.yaml          per-rule modes and their change log
   siem-with-llm feedback import --config config.yaml labels.csv      import analyst labels from CSV
+  siem-with-llm mapping test --config config.yaml alert.json         mapped fields and prompts, no LLM call
+  siem-with-llm check --config config.yaml                           check the config, LLM server and indexer
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import getpass
 import json
 import logging
@@ -21,15 +24,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
+from .check import FAIL, run_checks
 from .config import Config, ConfigError, load_config
-from .engine import Judge
+from .engine import Judge, PromptPlan, plan_prompts
 from .evaluate import EvalReport, evaluate
 from .feedback import import_feedback_csv
-from .mapping import Mapping, MappingError, load_mapping, normalize
+from .mapping import MAPPABLE_FIELDS, Mapping, MappingError, load_mapping, normalize
 from .models import LABELS, MODES, Alert, Judgment
 from .modes import RuleModes
-from .questions import PackError
-from .service import Service, build_judge, open_store
+from .policy import is_blocked
+from .prompt import build_messages
+from .questions import PackError, QuestionPack, load_pack
+from .service import Service, build_enricher, build_judge, open_store
 from .store import SchemaError
 
 
@@ -262,6 +268,89 @@ def cmd_feedback_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_alert_file(path: Path) -> list[tuple[int, dict]]:
+    """One JSON object (pretty-printed is fine), or JSONL such as Wazuh's alerts.json."""
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError as e:
+        raise InputError(f"cannot read {path}: {e}") from e
+    except ValueError:
+        return _read_jsonl(path)
+    return [(1, obj)] if isinstance(obj, dict) else _read_jsonl(path)
+
+
+_SHOW_CHARS = 200
+
+
+def _show(value: object) -> str:
+    if isinstance(value, datetime):
+        value = value.isoformat()
+    s = str(value).replace("\r", "\\r").replace("\n", "\\n")
+    return s if len(s) <= _SHOW_CHARS else s[:_SHOW_CHARS] + "...[shortened here; the prompts show what is sent]"
+
+
+def _print_plan(n: int, line: int, mapping_file: Path, mapping: Mapping, plan: PromptPlan, cfg: Config,
+                pack: QuestionPack) -> None:
+    a = plan.alert
+    print(f"Alert {n} (line {line}), mapping {mapping_file.name}, source_siem {a.source_siem}")
+    print(f"  {'event_id':<15} {_show(a.event_id)}")
+    for f in dataclasses.fields(Alert):
+        if f.name not in MAPPABLE_FIELDS:
+            continue
+        value = getattr(a, f.name)
+        if value is not None:
+            note = "  (untrusted)" if f.name in a.untrusted_fields else ""
+            print(f"  {f.name:<15} {_show(value)}{note}")
+        elif f.name in mapping.fields:
+            print(f"  {f.name:<15} -  (not found: {', '.join(mapping.fields[f.name])})")
+        else:
+            print(f"  {f.name:<15} -  (not in the mapping)")
+    enr = plan.enrichment
+    print("Added by siem-with-llm")
+    print(f"  {'block_exempt':<15} {'yes' if enr.src_is_block_exempt else 'no'}")
+    print(f"  {'src_alerts':<15} {enr.src_alert_count}  (counted in this file; the service counts its queue)")
+    if is_blocked(a, cfg.policy):
+        skipped = f"; not asked: {', '.join(plan.skipped)}" if plan.skipped else ""
+        print(f"  {'blocked':<15} yes (device_action {a.device_action} is in policy.blocked_actions){skipped}")
+    else:
+        print(f"  {'blocked':<15} no")
+    print(f"Prompts (question pack {pack.name} v{pack.version}), exactly as sent; every question has the same "
+          "system message")
+    for i, q in enumerate(plan.questions):
+        system, user = build_messages(pack, plan.text, q)
+        if i == 0:
+            print("=== system ===")
+            print(system["content"])
+        print(f"=== user, question {q.key} ===")
+        print(user["content"])
+
+
+def cmd_mapping_test(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    mapping_file = _mapping_path(cfg, args.source, args.mapping)
+    mapping = load_mapping(mapping_file)
+    pack = load_pack(cfg.question_pack)
+    path = Path(args.alert_file)
+    rows = _read_alert_file(path)
+    if not rows:
+        raise InputError(f"{path}: no alerts")
+    plans = plan_prompts(_normalize_rows(path, rows, mapping), pack, build_enricher(cfg), cfg.policy)
+    for n, ((line, _), plan) in enumerate(zip(rows, plans), 1):
+        if n > 1:
+            print()
+        _print_plan(n, line, mapping_file, mapping, plan, cfg, pack)
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    failed = 0
+    for r in run_checks(Path(args.config)):
+        print(f"{r.status:<5}{r.name}: {r.detail}", flush=True)
+        failed += r.status == FAIL
+    print("all checks passed" if not failed else f"{failed} check{'s' if failed > 1 else ''} failed")
+    return 1 if failed else 0
+
+
 def _default_actor() -> str:
     try:
         return getpass.getuser()
@@ -324,6 +413,21 @@ def _parser() -> argparse.ArgumentParser:
     fi.add_argument("csv")
     fi.add_argument("--source", help="source to use when the CSV has no source column")
     fi.set_defaults(func=cmd_feedback_import)
+
+    mp = sub.add_parser("mapping", help="mapping files")
+    mpsub = mp.add_subparsers(dest="mapping_command", required=True)
+    mt = mpsub.add_parser("test", help="show how a mapping reads alerts and the prompts the LLM would get "
+                                       "(the LLM is not called)")
+    mt.add_argument("--config", required=True)
+    mt.add_argument("--source", help="source whose mapping reads the alerts (default: the only source)")
+    mt.add_argument("--mapping", help="mapping file to test, instead of a source's")
+    mt.add_argument("alert_file", help="one JSON alert, or JSONL with one alert per line")
+    mt.set_defaults(func=cmd_mapping_test)
+
+    c = sub.add_parser("check", help="check the config, the LLM server and the indexer permissions; "
+                                     "exit code 1 if anything fails")
+    c.add_argument("--config", required=True)
+    c.set_defaults(func=cmd_check)
     return ap
 
 

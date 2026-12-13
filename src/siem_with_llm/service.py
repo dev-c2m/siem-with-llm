@@ -50,14 +50,21 @@ def resolve_concurrency(value: int | str, backend: OpenAICompatBackend) -> int:
     return slots
 
 
+def build_backend(cfg: Config, env: MappingABC[str, str] | None = None) -> OpenAICompatBackend:
+    return OpenAICompatBackend(cfg.llm.base_url, model=cfg.llm.model, api_key=cfg.llm.api_key(env),
+                               timeout_s=float(cfg.llm.timeout_s), top_logprobs=int(cfg.llm.top_logprobs))
+
+
+def build_enricher(cfg: Config) -> Enricher:
+    return Enricher(load_block_exempt_cidrs(cfg.block_exempt_cidrs_file), window_s=cfg.src_window_s)
+
+
 def build_judge(cfg: Config, seed: int | None = None, env: MappingABC[str, str] | None = None) -> Judge:
     """Builds the judge from the config. Asks the LLM server for its model name and slots but works without."""
-    backend = OpenAICompatBackend(cfg.llm.base_url, model=cfg.llm.model, api_key=cfg.llm.api_key(env),
-                                  timeout_s=float(cfg.llm.timeout_s), top_logprobs=int(cfg.llm.top_logprobs))
+    backend = build_backend(cfg, env)
     backend.discover_model_name()
     concurrency = resolve_concurrency(cfg.llm.concurrency, backend)
-    enricher = Enricher(load_block_exempt_cidrs(cfg.block_exempt_cidrs_file), window_s=cfg.src_window_s)
-    return Judge(load_pack(cfg.question_pack), backend, enricher, cfg.policy,
+    return Judge(load_pack(cfg.question_pack), backend, build_enricher(cfg), cfg.policy,
                  concurrency=concurrency, rng=random.Random(seed))
 
 
