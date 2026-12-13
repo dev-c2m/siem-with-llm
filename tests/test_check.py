@@ -3,7 +3,6 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlunsplit
 
 import pytest
 import yaml
@@ -294,7 +293,7 @@ def test_check_never_prints_secrets(tmp_path, llm_stub, indexer, capsys, monkeyp
     for k, v in secrets.items():
         monkeypatch.setenv(k, v)
     url_pw = "urlpass-5e3a"
-    user_url = urlunsplit(("http", "@".join([f"admin:{url_pw}", llm_stub.url.removeprefix("http://")]), "", "", ""))
+    user_url = llm_stub.url.replace("http://", f"http://admin:{url_pw}@")  # audit-allow: fake credential to test that check never prints URL passwords
     path = write_cfg(tmp_path, user_url, outputs=indexer_output(indexer), service={"host": "0.0.0.0"})
     assert main(["check", "--config", str(path)]) == 1
     captured = capsys.readouterr()
