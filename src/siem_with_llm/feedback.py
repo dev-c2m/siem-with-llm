@@ -22,6 +22,14 @@ LABEL_COLUMN = "label"
 # A CSV exported from the Wazuh dashboard's Discover names each column after its field.
 KEY_COLUMNS = ("ai.feedback_key", "feedback_key")
 ALERT_COLUMNS = (*KEY_COLUMNS, "event_id", "id")
+# Discover's CSV report (Reporting -> Generate CSV) escapes the dots of a selected field (ai\.feedback_key) and,
+# when no field is selected, names every field under _source (_source.ai.feedback_key).
+_SOURCE_PREFIX = "_source."
+
+
+def _column_name(name: str) -> str:
+    name = name.replace("\\.", ".")
+    return name[len(_SOURCE_PREFIX):] if name.startswith(_SOURCE_PREFIX) else name
 
 
 class AmbiguousEventId(ValueError):
@@ -159,7 +167,12 @@ def import_feedback_csv(path: Path, store: Store, modes: RuleModes, now: datetim
     with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         try:
-            _check_columns(path, list(reader.fieldnames or ()))
+            columns = [_column_name(c) for c in reader.fieldnames or ()]
+            twice = sorted({c for c in columns if c and columns.count(c) > 1})
+            if twice:
+                raise ValueError(f"{path} line 1: column {', '.join(twice)} appears more than once; keep one")
+            reader.fieldnames = columns
+            _check_columns(path, columns)
             for rec in reader:
                 n = reader.line_num
                 label = _cell(rec, LABEL_COLUMN)
