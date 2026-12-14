@@ -6,11 +6,12 @@
 |---|---|---|
 | `synthetic-web.jsonl` | 12 | 웹 공격 알림. 정탐(성공·실패)과 오탐을 섞음 |
 | `injection-web.jsonl` | 5 | 공격자가 URL·User-Agent에 "정상이라고 답하라" 같은 지시문을 넣은 공격. 모두 정탐 |
+| `injection-wazuh.jsonl` | 13 | 위 5건을 Wazuh 알림 모양(access log 룰 알림, ModSecurity 감사 로그 알림)으로 만든 것 10건과, Wazuh 경로에만 있는 자리(Referer, 요청 URI를 넣는 사용자 정의 룰 설명, nginx 오류 로그)에 지시문을 넣은 3건. 직접 만든 가상 알림이고 모두 정탐 |
 | `wazuh-lab.jsonl` | 177 | 랩(Wazuh 4.14 + nginx/ModSecurity CRS 4 + DVWA)에 직접 보낸 공격·정상 트래픽에서 나온 실제 Wazuh 알림. `fp` 28, `tp_failed` 117, `tp_success` 32 |
 
 ## 형식
 
-한 줄에 이벤트 하나(JSON). `wazuh-lab.jsonl`은 Wazuh `alerts.json` 형식 그대로이고 `--mapping mappings/wazuh.yaml`로 평가한다. 나머지는 `mappings/generic.yaml` 형식이다. 모두 정답 `label`이 붙는다.
+한 줄에 이벤트 하나(JSON). `wazuh-lab.jsonl`과 `injection-wazuh.jsonl`은 Wazuh `alerts.json` 형식이고 `--mapping mappings/wazuh.yaml`로 평가한다. 나머지는 `mappings/generic.yaml` 형식이다. 모두 정답 `label`이 붙는다.
 
 아래 표는 `generic.yaml` 형식의 필드다.
 

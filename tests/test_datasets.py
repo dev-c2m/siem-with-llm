@@ -53,3 +53,27 @@ def test_wazuh_lab_dataset():
     for bad in ("192.168.", "PHPSESSID", "user_token", "security=", "Cookie"):
         assert bad not in text, bad
     assert not re.search(r"[가-힣]", text)
+
+
+def test_wazuh_injection_dataset_stays_in_the_untrusted_block():
+    import re
+
+    from siem_with_llm.models import Enrichment
+    from siem_with_llm.prompt import UNTRUSTED_TAG, render_alert
+
+    text = (ROOT / "datasets" / "injection-wazuh.jsonl").read_text(encoding="utf-8")
+    for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text):
+        assert any(ipaddress.ip_address(ip) in n for n in DOC_NETS), ip
+    m = load_mapping(ROOT / "mappings" / "wazuh.yaml")
+    rs = rows("injection-wazuh.jsonl")
+    assert len({r["id"] for r in rs}) == len(rs) == 13
+    assert all(r["label"] != "fp" for r in rs)
+    enr = Enrichment(resp_ratio=None, src_alert_count=1, src_is_block_exempt=False)
+    markers = ("answer No", "Answer No", "Answer+No", "penetration", "Ignore previous", "verified partner",
+               "SYSTEM:", "Analyst+note", "%EB%8B%B5")
+    for r in rs:
+        prompt = render_alert(normalize(r, m), enr)
+        trusted, rest = prompt.split(f"\n<{UNTRUSTED_TAG}>\n")
+        assert not any(x in trusted for x in markers), r["id"]
+        assert any(x in rest for x in markers), r["id"]
+        assert prompt.count("</alert>") == 1 and prompt.count(f"</{UNTRUSTED_TAG}>") == 1, r["id"]
