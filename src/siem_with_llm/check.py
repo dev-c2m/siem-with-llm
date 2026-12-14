@@ -18,11 +18,11 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from .config import Config, ConfigError, check_bind_security, load_config
 from .enrich import load_block_exempt_cidrs
 from .mapping import MappingError, load_mapping
-from .outputs import INDEXER_PASSWORD_ENV, indexer_sink
+from .outputs import INDEXER_PASSWORD_ENV, indexer_sink, syslog_addresses
 from .questions import PackError, load_pack
 from .service import DEFAULT_CONCURRENCY, build_backend
 
-OK, FAIL, SKIP = "OK", "FAIL", "SKIP"
+OK, WARN, FAIL, SKIP = "OK", "WARN", "FAIL", "SKIP"
 
 # Small on purpose: one output token, and a question every model answers Yes to.
 PROBE_MESSAGES = [{"role": "system", "content": "Answer with Yes or No."},
@@ -31,7 +31,7 @@ PROBE_MESSAGES = [{"role": "system", "content": "Answer with Yes or No."},
 
 @dataclass(frozen=True)
 class CheckResult:
-    status: str  # OK, FAIL or SKIP (could not be tested; does not fail the run)
+    status: str  # OK, WARN (works but may not do what was meant), FAIL or SKIP (could not be tested)
     name: str
     detail: str
 
@@ -96,6 +96,8 @@ def _all(cfg: Config, config_path: Path, env: Mapping[str, str]) -> Iterator[Che
     for spec in cfg.outputs:
         if spec.get("type") == "wazuh_indexer":
             yield from _indexer(spec, env)
+        elif spec.get("type") == "syslog":
+            yield _syslog(spec)
 
 
 def _files(cfg: Config) -> Iterator[CheckResult]:
@@ -169,6 +171,24 @@ def _llm(cfg: Config, env: Mapping[str, str]) -> Iterator[CheckResult]:
                                                 "or No first (a thinking model needs thinking turned off)")
     else:
         yield CheckResult(FAIL, "llm logprobs", f"{r.error}: the server must return logprobs with top_logprobs")
+
+
+def _syslog(spec: dict) -> CheckResult:
+    host, port, protocol = spec.get("host"), spec.get("port", 514), spec.get("protocol", "udp")
+    name = f"syslog {f'[{host}]' if ':' in str(host) else host}:{port}/{protocol}"
+    if protocol not in ("udp", "tcp"):
+        return CheckResult(FAIL, name, f"protocol must be udp or tcp, not {protocol!r}")
+    try:
+        addrs = syslog_addresses(str(host), int(port), protocol)
+    except (OSError, ValueError, UnicodeError) as e:
+        return CheckResult(FAIL, name, f"cannot resolve {host}: {e}")
+    if protocol == "tcp":
+        return CheckResult(OK, name, f"tries {', '.join(addrs)} in turn" if len(addrs) > 1 else f"sends to {addrs[0]}")
+    if len(addrs) > 1:
+        return CheckResult(WARN, name, f"{host} resolves to {', '.join(addrs)}; UDP sends to {addrs[0]} and moves on only "
+                                       "after a send error, so a receiver listening on another can get nothing, with "
+                                       "no error: set host to the receiver's IP address")
+    return CheckResult(OK, name, f"sends to {addrs[0]}")
 
 
 def _indexer(spec: dict, env: Mapping[str, str]) -> Iterator[CheckResult]:

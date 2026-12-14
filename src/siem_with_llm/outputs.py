@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import threading
@@ -15,6 +16,7 @@ from typing import Protocol
 from .models import DEFAULT_VERDICT_LABELS
 from .store import JudgmentRecord
 
+log = logging.getLogger(__name__)
 _PRI = 134  # local0.info
 CONNECT_TIMEOUT_S = 2.0
 RETRY_AFTER_S = 30.0
@@ -88,6 +90,30 @@ def _hostname() -> str:
     return h[:255] or "-"
 
 
+def _resolve(host: str, port: int, protocol: str) -> list[tuple[int, tuple]]:
+    """(family, address) pairs in the order the syslog sink uses them.
+
+    UDP sends to the first address only and a receiver that is not there drops the message with no
+    error, so IPv4 comes first: syslog receivers (Wazuh remoted, rsyslog) listen on IPv4 by default,
+    while `localhost` often resolves to ::1 first. TCP keeps the resolver's order because
+    socket.create_connection tries every address in turn.
+    """
+    kind = socket.SOCK_DGRAM if protocol == "udp" else socket.SOCK_STREAM
+    seen: set[str] = set()
+    out = []
+    for family, _, _, _, addr in socket.getaddrinfo(host, port, type=kind):
+        if addr[0] not in seen:
+            seen.add(addr[0])
+            out.append((family, addr))
+    if protocol == "udp":
+        out.sort(key=lambda t: t[0] != socket.AF_INET)
+    return out
+
+
+def syslog_addresses(host: str, port: int, protocol: str) -> list[str]:
+    return [addr[0] for _, addr in _resolve(host, port, protocol)]
+
+
 class SyslogSink:
     def __init__(self, host: str, port: int = 514, protocol: str = "udp", app_name: str = "siem-with-llm"):
         if protocol not in ("udp", "tcp"):
@@ -98,6 +124,7 @@ class SyslogSink:
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
         self._addr: tuple = ()
+        self._turn = 0  # which resolved UDP address to use; moves on after a failure
         self._retry_at = 0.0  # monotonic time before which a failed target is not retried
 
     def _message(self, record: dict) -> bytes:
@@ -114,15 +141,21 @@ class SyslogSink:
             try:
                 if self.protocol == "udp":
                     if self._sock is None:
-                        family, _, _, _, self._addr = socket.getaddrinfo(
-                            self.host, self.port, type=socket.SOCK_DGRAM)[0]
+                        self._addr = ()
+                        targets = _resolve(self.host, self.port, "udp")
+                        family, self._addr = targets[self._turn % len(targets)]
                         self._sock = socket.socket(family, socket.SOCK_DGRAM)
+                        others = ", ".join(a[0] for _, a in targets if a != self._addr)
+                        log.info("%s: sending to %s%s", self.name, self._addr[0],
+                                 f" (the name also resolves to {others}, which gets nothing)" if others else "")
                     self._sock.sendto(msg, self._addr)
                     return
                 if self._sock is None:
                     self._sock = socket.create_connection((self.host, self.port), timeout=CONNECT_TIMEOUT_S)
                 self._sock.sendall(f"{len(msg)} ".encode("ascii") + msg)
             except OSError:
+                if self._addr:  # e.g. IPv4 first on a host with IPv6 only: try the next address next time
+                    self._turn += 1
                 self._close_sock()
                 self._retry_at = time.monotonic() + RETRY_AFTER_S
                 raise

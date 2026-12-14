@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
-from .check import FAIL, run_checks
+from .check import FAIL, WARN, run_checks
 from .config import Config, ConfigError, load_config
 from .engine import Judge, PromptPlan, plan_prompts
 from .evaluate import EvalReport, evaluate
@@ -343,11 +343,13 @@ def cmd_mapping_test(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    failed = 0
+    failed = warned = 0
     for r in run_checks(Path(args.config)):
         print(f"{r.status:<5}{r.name}: {r.detail}", flush=True)
         failed += r.status == FAIL
-    print("all checks passed" if not failed else f"{failed} check{'s' if failed > 1 else ''} failed")
+        warned += r.status == WARN
+    summary = "all checks passed" if not failed else f"{failed} check{'s' if failed > 1 else ''} failed"
+    print(summary + (f", {warned} warning{'s' if warned > 1 else ''}" if warned else ""))
     return 1 if failed else 0
 
 

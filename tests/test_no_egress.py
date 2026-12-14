@@ -313,7 +313,8 @@ def test_service_cli_and_integration_reach_only_configured_targets(tmp_path, tar
                     ["mapping", "test", "--config", c, "--source", "wazuh", alert], ["modes", "list", "--config", c],
                     ["modes", "set", "--config", c, "generic", "31103", "prioritize", "--actor", "test"],
                     ["modes", "history", "--config", c], ["feedback", "import", "--config", c, str(csv)]]
-        cli = Child(tmp_path, "cli", {llm, indexer}, json.dumps(commands))
+        # check resolves the syslog outputs' names
+        cli = Child(tmp_path, "cli", {llm, indexer, udp, tcp}, json.dumps(commands))
         children.append(cli)
         out = cli.finish(120)
         assert [x for x in out.splitlines() if x.startswith("exit ")] == ["exit 0"] * len(commands), out

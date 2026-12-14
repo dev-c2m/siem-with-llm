@@ -1,5 +1,6 @@
 import base64
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -301,3 +302,62 @@ def test_check_never_prints_secrets(tmp_path, llm_stub, indexer, capsys, monkeyp
     for value in [*secrets.values(), url_pw, base64.b64encode(b"siem-with-llm:indexer-pw-77d0").decode()]:
         assert value not in text
     assert "llm server" in text and "admin" not in text
+
+
+@pytest.fixture
+def fake_dns(monkeypatch):
+    """Resolves syslog.example to the addresses set in names; other names resolve as usual."""
+    real = socket.getaddrinfo
+    names = {"syslog.example": ["::1", "127.0.0.1"]}
+
+    def fake(host, port, family=0, type=0, proto=0, flags=0):
+        if host not in names:
+            return real(host, port, family, type, proto, flags)
+        if not names[host]:
+            raise socket.gaierror("Name or service not known")
+        return [(socket.AF_INET6, type, 0, "", (a, port, 0, 0)) if ":" in a else
+                (socket.AF_INET, type, 0, "", (a, port)) for a in names[host]]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+    return names
+
+
+def syslog_output(**kw):
+    return [{"type": "syslog", "host": "syslog.example", "port": 5514, **kw}]
+
+
+def test_check_warns_when_a_udp_syslog_name_has_several_addresses(tmp_path, llm_stub, fake_dns, capsys):
+    path = write_cfg(tmp_path, llm_stub.url, outputs=syslog_output(protocol="udp"))
+    r = results(path)["syslog syslog.example:5514/udp"]
+    assert r.status == "WARN" and "127.0.0.1" in r.detail and "::1" in r.detail and "IP address" in r.detail
+    assert main(["check", "--config", str(path)]) == 0  # a warning does not fail the run
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert any(line.startswith("WARN syslog syslog.example:5514/udp: ") for line in lines)
+    assert lines[-1] == "all checks passed, 1 warning"
+
+
+def test_check_syslog_single_address_and_tcp_are_ok(tmp_path, llm_stub, fake_dns):
+    fake_dns["syslog.example"] = ["192.0.2.7"]
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=syslog_output()))["syslog syslog.example:5514/udp"]
+    assert r.status == "OK" and r.detail == "sends to 192.0.2.7"
+    # TCP tries each address in turn and a refused connection is an error, so several addresses are fine.
+    fake_dns["syslog.example"] = ["2001:db8::7", "192.0.2.7"]
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=syslog_output(protocol="tcp")))
+    assert r["syslog syslog.example:5514/tcp"].status == "OK"
+    assert r["syslog syslog.example:5514/tcp"].detail == "tries 2001:db8::7, 192.0.2.7 in turn"
+
+
+def test_check_syslog_fails_on_unknown_name_or_protocol(tmp_path, llm_stub, fake_dns):
+    fake_dns["syslog.example"] = []
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=syslog_output()))["syslog syslog.example:5514/udp"]
+    assert r.status == "FAIL" and "cannot resolve syslog.example" in r.detail
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=syslog_output(protocol="tls")))
+    assert r["syslog syslog.example:5514/tls"].status == "FAIL"
+    assert "udp or tcp" in r["syslog syslog.example:5514/tls"].detail
+
+
+def test_check_syslog_ipv6_literal_is_bracketed(tmp_path, llm_stub, fake_dns):
+    fake_dns["2001:db8::7"] = ["2001:db8::7"]
+    out = [{"type": "syslog", "host": "2001:db8::7", "port": 5514}]
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=out))["syslog [2001:db8::7]:5514/udp"]
+    assert r.status == "OK" and r.detail == "sends to 2001:db8::7"

@@ -1,3 +1,4 @@
+import errno
 import json
 import socket
 import dataclasses
@@ -72,6 +73,67 @@ def test_syslog_udp_resolves_once_and_backs_off(monkeypatch):
         with pytest.raises(OSError):
             bad.write({"event_id": "e1"})
     assert calls == ["siem.invalid"]
+
+
+def _fake_getaddrinfo(monkeypatch, *addrs):
+    """Resolve every name to `addrs` (IPv6 written with a colon), in that order."""
+    def fake(host, port, family=0, type=0, proto=0, flags=0):
+        return [(socket.AF_INET6, type, 0, "", (a, port, 0, 0)) if ":" in a else
+                (socket.AF_INET, type, 0, "", (a, port)) for a in addrs]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+
+
+def test_syslog_udp_prefers_ipv4_when_a_name_has_both(monkeypatch, caplog):
+    # localhost often resolves to ::1 first; a receiver listening on IPv4 only would get nothing, with no error.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.settimeout(2)
+    _fake_getaddrinfo(monkeypatch, "::1", "127.0.0.1")
+    sink = SyslogSink("siem.example", srv.getsockname()[1], "udp")
+    with caplog.at_level("INFO", logger="siem_with_llm.outputs"):
+        sink.write({"event_id": "e1"})
+    sink.close()
+    assert srv.recv(65535).startswith(b"<134>1 ")
+    srv.close()
+    assert "sending to 127.0.0.1" in caplog.text and "::1" in caplog.text
+
+
+def test_syslog_udp_moves_to_the_next_address_after_a_send_failure(monkeypatch):
+    # An IPv6-only host must not keep picking the IPv4 address it cannot reach.
+    _fake_getaddrinfo(monkeypatch, "2001:db8::1", "192.0.2.7")
+    sent = []
+
+    class FakeSocket:
+        def __init__(self, family, kind):
+            self.family = family
+
+        def sendto(self, msg, addr):
+            if self.family == socket.AF_INET:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            sent.append(addr[0])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(socket, "socket", FakeSocket)
+    sink = SyslogSink("syslog.example", 514, "udp")
+    with pytest.raises(OSError):
+        sink.write({"event_id": "e1"})
+    for event_id in ("e2", "e3"):
+        sink._retry_at = 0.0  # skip the back-off
+        sink.write({"event_id": event_id})
+    assert sent == ["2001:db8::1", "2001:db8::1"]
+
+
+def test_syslog_addresses_order(monkeypatch):
+    from siem_with_llm.outputs import syslog_addresses
+    _fake_getaddrinfo(monkeypatch, "2001:db8::1", "192.0.2.7", "2001:db8::1", "198.51.100.7")
+    assert syslog_addresses("h", 514, "udp") == ["192.0.2.7", "198.51.100.7", "2001:db8::1"]
+    # TCP tries every address in the resolver's order (socket.create_connection), so the order is kept.
+    assert syslog_addresses("h", 514, "tcp") == ["2001:db8::1", "192.0.2.7", "198.51.100.7"]
+    _fake_getaddrinfo(monkeypatch, "2001:db8::1")
+    assert syslog_addresses("h", 514, "udp") == ["2001:db8::1"]
 
 
 def test_syslog_tcp_octet_counting():
