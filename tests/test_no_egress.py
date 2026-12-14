@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 import siem_with_llm
+from siem_with_llm.outputs import SHIPPED_PROB_KEYS, ai_field_paths
 
 ROOT = Path(__file__).parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "wazuh"
@@ -95,6 +96,9 @@ class Targets:
                 if self.path.startswith("/_msearch"):
                     _reply(self, {"responses": [{"hits": {"hits": [{"_index": "wazuh-alerts-4.x-2026.11.02",
                                                                     "_id": f"d{n}"}]}} for n in range(len(heads))]})
+                elif "/_mapping/field/" in self.path:
+                    fields = {f: {} for f in ai_field_paths(SHIPPED_PROB_KEYS)}
+                    _reply(self, {"wazuh-alerts-4.x-2026.11.02": {"mappings": fields}})
                 elif self.path.startswith("/_bulk"):
                     me.got["bulk"] += len(heads)
                     _reply(self, {"errors": False, "items": [{"update": dict(h["update"], status=200)} for h in heads]})

@@ -8,10 +8,12 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from .models import DEFAULT_VERDICT_LABELS
 from .store import JudgmentRecord
@@ -41,6 +43,11 @@ def _alert_zulu(dt: datetime | None) -> str | None:
         return None
 
 
+def feedback_key(source: str, event_id: str) -> str:
+    """One value an analyst can copy from the SIEM to label the alert (`feedback import`)."""
+    return f"{source}:{event_id}"
+
+
 def output_record(rec: JudgmentRecord, labels: Mapping[str, str] = DEFAULT_VERDICT_LABELS) -> dict:
     return {
         "event_id": rec.event_id, "source": rec.source, "rule_id": rec.rule_id, "verdict": rec.verdict,
@@ -48,6 +55,7 @@ def output_record(rec: JudgmentRecord, labels: Mapping[str, str] = DEFAULT_VERDI
         "mode": rec.mode, "probs": {k: _round(v) for k, v in rec.probs.items()}, "model": rec.model,
         "judged_at": _zulu(rec.judged_at), "verdict_label": labels.get(rec.verdict, rec.verdict),
         "alert_time": _alert_zulu(rec.alert_time), "policy_rule": rec.policy_rule, "reason": rec.reason,
+        "feedback_key": feedback_key(rec.source, rec.event_id),
     }
 
 
@@ -57,6 +65,30 @@ _IDENTITY_KEYS = ("event_id", "source", "rule_id", "alert_time")
 def ai_fields(record: dict) -> dict:
     """The judgment part of an output record, without the keys that identify the alert."""
     return {k: v for k, v in record.items() if k not in _IDENTITY_KEYS}
+
+
+FEEDBACK_FIELDS = ("label", "at")
+
+
+def feedback_output(source: str, event_id: str, label: str, at: datetime, alert_time: datetime | None) -> dict:
+    """What the indexer writes as ai.feedback, and what it needs to find the alert.
+
+    No analyst name: everyone who can open the dashboard would see it."""
+    return {"event_id": event_id, "source": source, "alert_time": _alert_zulu(alert_time),
+            "feedback": {"label": label, "at": _zulu(at)}}
+
+
+# The ai.probs keys integrations/wazuh/ai-mapping.json and ai-template.json map (the shipped questions' keys).
+SHIPPED_PROB_KEYS = ("attack", "success", "failed", "benign")
+
+
+def ai_field_paths(question_keys: Iterable[str]) -> frozenset[str]:
+    """Every field a write may add under ai.*. An alert index must already map each one: the indexer role
+    may not add mappings, so a write with an unmapped field is refused (HTTP 403)."""
+    sample = ai_fields(output_record(JudgmentRecord("s", "e", "r", "fp", 0.0, "none", 0, "observe", {}, "m", 0.0,
+                                                    datetime(2000, 1, 1, tzinfo=timezone.utc))))
+    return frozenset({f"ai.{k}" for k in sample if k != "probs"} | {f"ai.probs.{k}" for k in question_keys}
+                     | {f"ai.feedback.{k}" for k in FEEDBACK_FIELDS})
 
 
 class OutputSink(Protocol):
@@ -175,6 +207,31 @@ class SyslogSink:
 INDEXER_PASSWORD_ENV = "SIEM_WITH_LLM_INDEXER_PASSWORD"
 _INDEXER_OPTIONS = ("index_pattern", "write_to_alert", "judgment_index", "ca_cert", "verify_hostname",
                     "max_wait_s", "sources")
+
+
+def indexer_sink_name(url: str) -> str:
+    """The indexer output's name; its database queue (outbox) is kept under it."""
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return f"wazuh_indexer:{parts.hostname}:{port}"
+
+
+@dataclass(frozen=True)
+class FeedbackTarget:
+    """An indexer output that writes analyst labels into the alerts of these sources (None: every source)."""
+    sink: str
+    sources: frozenset[str] | None
+
+    def wants(self, source: str) -> bool:
+        return self.sources is None or source in self.sources
+
+
+def feedback_targets(specs: Sequence[Mapping]) -> list[FeedbackTarget]:
+    """Indexer outputs that write into the alerts. One writing to a separate index gets no labels: it writes each
+    judgment as a whole document, so a judgment written after the label (a retry, a later run) would erase it."""
+    return [FeedbackTarget(indexer_sink_name(spec["url"]),
+                           None if spec.get("sources") is None else frozenset(spec["sources"]))
+            for spec in specs if spec.get("type") == "wazuh_indexer" and spec.get("write_to_alert", True)]
 
 
 def indexer_sink(spec: Mapping, env: Mapping[str, str], store=None, start_thread: bool = True) -> OutputSink:

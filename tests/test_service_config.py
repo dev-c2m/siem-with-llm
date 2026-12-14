@@ -62,6 +62,17 @@ def test_wazuh_indexer_output_validation(tmp_path):
         _cfg(tmp_path, "[{type: wazuh_indexer, url: 'ftp://x', username: svc}]")
 
 
+def test_two_outputs_to_one_indexer_are_rejected(tmp_path):
+    # They would share one database queue, and each would write the other's judgments and labels.
+    one = "{type: wazuh_indexer, url: 'https://127.0.0.1:9201', username: svc, sources: [generic]}"
+    other = "{type: wazuh_indexer, url: 'https://127.0.0.1:9201/', username: svc2, write_to_alert: false}"
+    with pytest.raises(ConfigError, match=r"outputs\[1\]: outputs\[0\] already writes"):
+        _cfg(tmp_path, f"[{one}, {other}]")
+    assert len(_cfg(tmp_path, f"[{one}, {other.replace('9201', '9202')}]").outputs) == 2
+    with pytest.raises(ConfigError, match="(?i)port"):
+        _cfg(tmp_path, "[{type: wazuh_indexer, url: 'https://127.0.0.1:x', username: svc}]")
+
+
 def test_wazuh_indexer_rejects_password_in_file(tmp_path):
     with pytest.raises(ConfigError, match="password_env"):
         _cfg(tmp_path, "[{type: wazuh_indexer, url: 'https://127.0.0.1:9201', username: svc, password: x}]")

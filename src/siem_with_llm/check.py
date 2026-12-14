@@ -19,7 +19,7 @@ from .config import Config, ConfigError, check_bind_security, load_config
 from .enrich import load_block_exempt_cidrs
 from .mapping import MappingError, load_mapping
 from .models import NO_YES_NO_ERROR
-from .outputs import INDEXER_PASSWORD_ENV, indexer_sink, syslog_addresses
+from .outputs import INDEXER_PASSWORD_ENV, ai_field_paths, indexer_sink, syslog_addresses
 from .questions import PackError, load_pack
 from .service import DEFAULT_CONCURRENCY, build_backend
 
@@ -94,9 +94,15 @@ def _all(cfg: Config, config_path: Path, env: Mapping[str, str]) -> Iterator[Che
     yield from _files(cfg)
     yield _ingest(cfg, env)
     yield from _llm(cfg, env)
+    fields = None
+    if any(spec.get("type") == "wazuh_indexer" for spec in cfg.outputs):
+        try:
+            fields = ai_field_paths(q.key for q in load_pack(cfg.question_pack).questions)
+        except PackError:
+            fields = None
     for spec in cfg.outputs:
         if spec.get("type") == "wazuh_indexer":
-            yield from _indexer(spec, env)
+            yield from _indexer(spec, env, fields)
         elif spec.get("type") == "syslog":
             yield _syslog(spec)
 
@@ -192,10 +198,12 @@ def _syslog(spec: dict) -> CheckResult:
     return CheckResult(OK, name, f"sends to {addrs[0]}")
 
 
-def _indexer(spec: dict, env: Mapping[str, str]) -> Iterator[CheckResult]:
+def _indexer(spec: dict, env: Mapping[str, str], ai_fields: frozenset[str] | None) -> Iterator[CheckResult]:
+    """`ai_fields`: what the alert indices must map (None: the question pack could not be read)."""
     name = f"indexer {_host_port(str(spec.get('url')))}"
     var = spec.get("password_env") or INDEXER_PASSWORD_ENV
-    later = ["login", "search", "write"] if spec.get("write_to_alert", True) else ["login", "write"]
+    to_alert = spec.get("write_to_alert", True)
+    later = ["login", "search", "write", "ai mapping"] if to_alert else ["login", "write"]
     if not env.get(var):
         yield CheckResult(FAIL, f"{name} password", f"set the indexer password in the {var} environment variable")
         for what in later:
@@ -210,7 +218,10 @@ def _indexer(spec: dict, env: Mapping[str, str]) -> Iterator[CheckResult]:
             yield CheckResult(SKIP, f"{name} {what}", "login failed")
         return
     try:
-        for status, what, detail in sink.check_access():
-            yield CheckResult(status, f"{name} {what}", detail)
+        results = sink.check_access(ai_fields or ())
     finally:
         sink.close()
+    for status, what, detail in results:
+        yield CheckResult(status, f"{name} {what}", detail)
+    if to_alert and ai_fields is None:
+        yield CheckResult(SKIP, f"{name} ai mapping", "the question pack could not be read")

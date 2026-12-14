@@ -21,7 +21,7 @@ from .enrich import Enricher, load_block_exempt_cidrs
 from .mapping import Mapping, load_mapping
 from .metrics import Counters
 from .modes import RuleModes
-from .outputs import OutputSink, build_sinks
+from .outputs import FeedbackTarget, OutputSink, build_sinks, feedback_targets
 from .questions import load_pack
 from .store import Store
 from .worker import Worker
@@ -73,6 +73,15 @@ def with_indexer_sources(outputs: Iterable[dict], mappings: dict[str, Mapping]) 
     wazuh = [name for name, m in mappings.items() if m.source_siem == "wazuh"]
     return tuple(dict(o, sources=wazuh) if o.get("type") == "wazuh_indexer" and "sources" not in o else o
                  for o in outputs)
+
+
+def feedback_targets_for(cfg: Config) -> list[FeedbackTarget]:
+    """The indexer outputs that write analyst labels into alerts, as the service builds them. Needs no
+    password: labels go through the database, and the running service sends them."""
+    specs = cfg.outputs
+    if any(o.get("type") == "wazuh_indexer" and "sources" not in o for o in specs):
+        specs = with_indexer_sources(specs, {name: load_mapping(path) for name, path in cfg.sources.items()})
+    return feedback_targets(specs)
 
 
 def stall_seconds(llm_timeout_s: float, n_questions: int) -> float:
@@ -185,8 +194,9 @@ class Service:
         except Exception:
             self._lock.release()
             raise
+        outputs = with_indexer_sources(cfg.outputs, mappings)
         try:
-            sinks = build_sinks(with_indexer_sources(cfg.outputs, mappings), env, store=self.store)
+            sinks = build_sinks(outputs, env, store=self.store)
         except Exception:
             self.store.close()
             self._lock.release()
@@ -202,7 +212,8 @@ class Service:
         self.app = ServiceApp(self.store, mappings, self.modes, self.counters, svc.ingest_key(env),
                               max_body_bytes=int(svc.max_body_bytes), max_queue=int(svc.max_queue),
                               verdict_labels=cfg.verdict_labels,
-                              monitor=ServiceMonitor(self.worker, sinks, self.store, stall_s))
+                              monitor=ServiceMonitor(self.worker, sinks, self.store, stall_s),
+                              feedback_targets=feedback_targets(outputs))
         self._stop = threading.Event()
         self._http: ThreadingHTTPServer | None = None
         self._threads: list[threading.Thread] = []

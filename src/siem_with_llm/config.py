@@ -201,7 +201,10 @@ def _outputs(data: dict, under_base) -> tuple[dict, ...]:
         raw = [{"type": "jsonl", "path": "output/judgments.jsonl"}]
     if not isinstance(raw, list):
         raise ConfigError("'outputs' must be a list")
+    from .outputs import indexer_sink_name
+
     out = []
+    indexers: dict[str, int] = {}
     for i, spec in enumerate(raw):
         if not isinstance(spec, dict) or spec.get("type") not in ("jsonl", "syslog", "wazuh_indexer"):
             raise ConfigError(f"outputs[{i}]: type must be jsonl, syslog or wazuh_indexer")
@@ -215,6 +218,15 @@ def _outputs(data: dict, under_base) -> tuple[dict, ...]:
                 raise ConfigError(f"outputs[{i}]: syslog needs a host")
         else:
             _check_indexer(i, spec, under_base)
+            try:
+                name = indexer_sink_name(spec["url"])
+            except ValueError as exc:
+                raise ConfigError(f"outputs[{i}]: wazuh_indexer url: {exc}") from None
+            # Their database queues are kept under this name, so each would also write the other's.
+            if name in indexers:
+                raise ConfigError(f"outputs[{i}]: outputs[{indexers[name]}] already writes to the indexer at "
+                                  f"{spec['url']}; list it once (sources picks what it gets)")
+            indexers[name] = i
         out.append(spec)
     return tuple(out)
 

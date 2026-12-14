@@ -1,12 +1,14 @@
 import json
 import logging
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from siem_with_llm.outputs import ai_fields
-from siem_with_llm.wazuh_indexer import WazuhIndexerSink, target_indices
+from siem_with_llm.store import Store
+from siem_with_llm.wazuh_indexer import FEEDBACK_SCRIPT, JUDGMENT_SCRIPT, WazuhIndexerSink, target_indices
 
 REC = {"event_id": "1793610025.112971", "source": "wazuh", "rule_id": "31103", "verdict": "tp_failed",
        "confidence": 0.98, "ai_action": "none", "risk_score": 50, "mode": "observe",
@@ -137,7 +139,7 @@ def test_writes_with_msearch_then_bulk(indexer):
     assert bulk["path"] == "/_bulk?refresh=false"
     assert bulk["ndjson"][0] == {"update": {"_index": "wazuh-alerts-4.x-2026.11.18", "_id": "doc1-0",
                                             "retry_on_conflict": 3}}
-    assert bulk["ndjson"][1] == {"script": {"lang": "painless", "source": "ctx._source.ai = params.ai",
+    assert bulk["ndjson"][1] == {"script": {"lang": "painless", "source": JUDGMENT_SCRIPT,
                                             "params": {"ai": ai_fields(REC)}}}
     assert all(r["headers"]["Authorization"].startswith("Basic ") for r in indexer.requests)
     assert not any("_update_by_query" in r["path"] for r in indexer.requests)
@@ -173,7 +175,7 @@ def test_bulk_item_429_pauses_and_keeps_only_failed(indexer, clock, caplog):
         s.write(dict(REC, event_id=f"e{i}"))
     assert s.process_due() == 2 and s.pending == 1
     assert s.problem() == "wazuh_indexer output failing" and "HTTP 429" in caplog.text
-    assert "1 judgments waiting" in caplog.text
+    assert "1 writes waiting" in caplog.text
     n = len(indexer.requests)
     clock.advance(1.0)
     assert s.process_due() == 0 and len(indexer.requests) == n  # paused
@@ -649,3 +651,365 @@ def test_pending_counts_entries_being_written(indexer, clock):
     assert s.process_due() == 3
     assert len(seen) == 2 and all(x == (3, 3, 4) for x in seen)
     assert s.pending == 0 and s.stats()["oldest_s"] == 0
+
+
+MAPPING_PUT = {"type": "security_exception",
+               "reason": "no permissions for [indices:admin/mapping/put] and User [name=svc, backend_roles=[]]"}
+
+
+def unmapped_indexer(s, index_of, lacking):
+    """Replaces the sink's requests: event id -> its alert's index; writes to `lacking` indices get the
+    mapping/put 403, the rest succeed. Returns the list of written event ids."""
+    written, found = [], {}
+
+    def request(method, path, body):
+        if path.startswith("/_msearch"):
+            hits = []
+            for n, query in enumerate(body[1::2]):
+                eid = json.dumps(query).split('"id": "')[1].split('"')[0]
+                found[f"d-{eid}"] = eid
+                hits.append({"hits": {"hits": [{"_index": index_of(eid), "_id": f"d-{eid}"}]}})
+            return {"responses": hits}
+        items = []
+        for head in body[0::2]:
+            index, eid = head["update"]["_index"], found[head["update"]["_id"]]
+            if index in lacking:
+                items.append({"update": {"status": 403, "error": MAPPING_PUT}})
+            else:
+                written.append(eid)
+                items.append({"update": {"status": 200}})
+        return {"items": items}
+
+    s._request = request
+    return written
+
+
+YESTERDAY, TODAY = "wazuh-alerts-4.x-2026.12.09", "wazuh-alerts-4.x-2026.12.10"
+
+
+def by_day(eid):
+    return YESTERDAY if eid.startswith("old") else TODAY
+
+
+def judgment(eid, alert_time):
+    return dict(REC, event_id=eid, alert_time=alert_time)
+
+
+def test_missing_field_mapping_beside_a_newer_alert_written_to_another_index_fails_only_that_write(clock, caplog):
+    # An alert from before midnight goes to yesterday's index, which lacks the newest ai fields.
+    caplog.set_level(logging.WARNING)
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False)
+    written = unmapped_indexer(s, by_day, {YESTERDAY})
+    s.write(judgment("old", "2026-12-09T23:59:58Z"))
+    s.write(judgment("new", "2026-12-10T00:00:01Z"))
+    assert s.process_due() == 1 and written == ["new"] and s.pending == 1 and s.problem() is None
+    assert f"{YESTERDAY} lacks a mapping" in caplog.text
+    assert "apply integrations/wazuh/ai-mapping.json to every index of wazuh-alerts-4.x-*" in caplog.text
+
+
+def test_missing_field_mapping_of_an_old_alert_alone_in_its_batch_uses_an_earlier_write(clock, caplog):
+    # The newer alert's judgment was written in an earlier pass; the old one is retried alone and given up.
+    caplog.set_level(logging.WARNING)
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False, max_wait_s=60)
+    unmapped_indexer(s, by_day, {YESTERDAY})
+    s.write(judgment("new", "2026-12-10T00:00:01Z"))
+    assert s.process_due() == 1
+    s.write(judgment("old", "2026-12-09T23:59:58Z"))
+    for _ in range(30):
+        s.process_due()
+        assert s.problem() is None
+        clock.advance(5)
+    assert s.pending == 0 and s.stats()["given_up"] == 1 and "indexer failing" not in caplog.text
+
+
+def test_old_alert_waits_for_a_newer_judgment_then_is_given_up(clock, tmp_path):
+    # Sparse traffic after midnight: until a newer alert is written to today's index, nothing tells
+    # yesterday's index from a current one that lacks the mapping, so writes pause.
+    store = Store(tmp_path / "s.db")
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False, max_wait_s=300,
+                         store=store)
+    unmapped_indexer(s, by_day, {YESTERDAY})
+    s.write(judgment("old", "2026-12-09T23:59:58Z"))
+    downs, was_down, given_up_at = 0, False, None
+    for step in range(1200):
+        if step == 200:
+            s.write(judgment("new", "2026-12-10T00:03:20Z"))
+        s.process_due()
+        down = s.problem() is not None
+        downs += down and not was_down
+        was_down = down
+        if given_up_at is None and s.stats()["given_up"]:
+            given_up_at = step
+        clock.advance(1)
+    assert downs == 1 and not was_down
+    assert given_up_at is not None and 200 + 300 <= given_up_at <= 200 + 60 + 300 + 60  # pause, then retry delays
+    assert s.pending == 0 and store.outbox_count(s.name) == 0
+
+
+def test_missing_field_mapping_of_the_newest_alert_pauses_even_if_an_older_one_took_its_write(clock, caplog):
+    caplog.set_level(logging.WARNING)
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False)
+    written = unmapped_indexer(s, lambda eid: TODAY if eid.startswith("new") else YESTERDAY, {TODAY})
+    s.write(judgment("old", "2026-12-09T10:00:00Z"))
+    assert s.process_due() == 1
+    s.write(judgment("new", "2026-12-10T10:00:00Z"))
+    assert s.process_due() == 0 and written == ["old"] and s.problem() == "wazuh_indexer output failing"
+    assert f"{TODAY} lacks a field mapping" in caplog.text and "ai-mapping.json" in caplog.text
+
+
+@pytest.mark.parametrize("old_time", [None, "not a time"])
+def test_missing_field_mapping_without_an_alert_time_pauses(clock, old_time):
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False)
+    unmapped_indexer(s, by_day, {YESTERDAY})
+    s.write(judgment("new", "2026-12-10T12:00:00Z"))
+    assert s.process_due() == 1
+    s.write(judgment("old", old_time))
+    assert s.process_due() == 0 and s.problem() == "wazuh_indexer output failing"
+
+
+def test_missing_field_mapping_where_a_newer_alert_was_written_pauses(clock):
+    # The same index took a newer alert's judgment, so it may well be the current one.
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False)
+    unmapped_indexer(s, lambda eid: TODAY, set())
+    s.write(judgment("new", "2026-12-10T12:00:00Z"))
+    assert s.process_due() == 1
+    unmapped_indexer(s, lambda eid: TODAY, {TODAY})
+    s.write(judgment("old", "2026-12-10T10:00:00Z"))
+    assert s.process_due() == 0 and s.problem() == "wazuh_indexer output failing"
+
+
+def test_an_alert_time_in_the_future_is_not_taken_for_the_newest(clock):
+    # One alert from a host with a wrong clock must not make the current index look like an old one.
+    now = datetime(2026, 12, 10, 10, tzinfo=timezone.utc)
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False, wall_clock=lambda: now)
+    written = unmapped_indexer(s, lambda eid: "wazuh-alerts-4.x-2027.06.01" if eid == "future" else TODAY, {TODAY})
+    s.write(judgment("future", "2027-06-01T00:00:00Z"))
+    s.write(judgment("current", "2026-12-10T09:59:00Z"))  # today's index lacks the mapping
+    assert s.process_due() == 1 and written == ["future"] and s.problem() == "wazuh_indexer output failing"
+
+
+def test_the_newest_judged_alert_is_forgotten_after_a_day(clock):
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False)
+    unmapped_indexer(s, by_day, {YESTERDAY})
+    s.write(judgment("new", "2026-12-10T00:00:01Z"))
+    assert s.process_due() == 1
+    clock.advance(86400)
+    s.write(judgment("old", "2026-12-09T23:59:58Z"))
+    assert s.process_due() == 0 and s.problem() == "wazuh_indexer output failing"
+
+
+def test_index_names_are_not_compared(clock):
+    # After switching from daily indices to rollover, the current index sorts before yesterday's.
+    s = WazuhIndexerSink("http://127.0.0.1:9", "svc", "pw", clock=clock, start_thread=False)
+    rollover = "wazuh-alerts-4.x-000005"
+    written = unmapped_indexer(s, lambda eid: YESTERDAY if eid.startswith("old") else rollover, {YESTERDAY})
+    s.write(judgment("old", "2026-12-09T23:59:58Z"))
+    s.write(judgment("new", "2026-12-10T00:00:01Z"))
+    assert s.process_due() == 1 and written == ["new"] and s.problem() is None
+
+
+def test_missing_field_mapping_alone_pauses(indexer, clock, caplog):
+    # Nothing newer has been written: the current index may be the one lacking the mapping.
+    caplog.set_level(logging.WARNING)
+    indexer.item_status = [403]
+    indexer.bulk_errors = [MAPPING_PUT]
+    s = sink(indexer, clock=clock)
+    s.write(dict(REC, alert_time="2026-11-18T10:00:00Z"))
+    assert s.process_due() == 0 and s.problem() == "wazuh_indexer output failing"
+    assert "indices:admin/mapping/put" in caplog.text
+
+
+FB = {"event_id": REC["event_id"], "source": "wazuh", "alert_time": None,
+      "feedback": {"label": "fp", "at": "2026-11-18T01:00:00Z"}}
+AT = datetime(2026, 11, 18, 1, tzinfo=timezone.utc)
+
+
+def label(store, sink_name, record=FB, label=None):
+    """What `feedback import` or POST /v1/feedback does: saves the label and queues it for the indexer."""
+    if label is not None:
+        record = dict(record, feedback=dict(record["feedback"], label=label))
+    store.upsert_feedback(record["source"], record["event_id"], record["feedback"]["label"], None, AT,
+                          outbox=[(sink_name, record)])
+
+
+def run_scripts(bulks):
+    """Applies the bulk updates to one alert document the way the two Painless scripts do."""
+    doc = {}
+    for r in bulks:
+        for action in r["ndjson"][1::2]:
+            script = action["script"]
+            if script["source"] == JUDGMENT_SCRIPT:
+                ai = dict(script["params"]["ai"])
+                old = doc.get("ai")
+                if isinstance(old, dict) and old.get("feedback") is not None:
+                    ai["feedback"] = old["feedback"]
+                doc["ai"] = ai
+            else:
+                assert script["source"] == FEEDBACK_SCRIPT
+                if not isinstance(doc.get("ai"), dict):
+                    doc["ai"] = {}
+                doc["ai"]["feedback"] = script["params"]["feedback"]
+    return doc
+
+
+def test_scripts_change_only_their_part_of_ai():
+    assert "new HashMap(params.ai)" in JUDGMENT_SCRIPT and "old.get('feedback')" in JUDGMENT_SCRIPT
+    assert "ctx._source.ai.put('feedback', params.feedback)" in FEEDBACK_SCRIPT and "params.ai" not in FEEDBACK_SCRIPT
+
+
+def test_feedback_is_written_with_the_feedback_script(indexer, tmp_path):
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, store=store)
+    label(store, s.name)
+    label(store, s.name, dict(FB, event_id="2", alert_time="2026-11-17T15:30:00Z"))
+    assert s.process_due() == 2 and s.pending == 0 and store.outbox_count(s.name) == 0
+    search, bulk = indexer.requests
+    # Without the judgment's alert time, the alert's day is unknown.
+    assert [h["index"] for h in search["ndjson"][0::2]] == [
+        "wazuh-alerts-4.x-*", "wazuh-alerts-4.x-2026.11.17,wazuh-alerts-4.x-2026.11.16"]
+    assert bulk["ndjson"][1] == {"script": {"lang": "painless", "source": FEEDBACK_SCRIPT,
+                                            "params": {"feedback": FB["feedback"]}}}
+    assert run_scripts([bulk]) == {"ai": {"feedback": FB["feedback"]}}  # an alert not judged yet gets an ai object
+
+
+def test_feedback_from_before_a_restart_is_sent(indexer, tmp_path):
+    from siem_with_llm.outputs import indexer_sink_name
+    store = Store(tmp_path / "s.db")
+    label(store, indexer_sink_name(indexer.url))  # e.g. by `feedback import` while the service was stopped
+    s = sink(indexer, store=store)
+    assert s.process_due() == 1 and store.outbox_count(s.name) == 0
+
+
+def test_feedback_added_while_running_is_sent(indexer, clock, tmp_path):
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store)
+    assert s.process_due() == 0
+    label(store, s.name)  # by `feedback import`, another process
+    assert s.process_due() == 0  # read from the database every 2 s
+    clock.advance(2.0)
+    assert s.process_due() == 1 and s.pending == 0
+
+
+def test_feedback_row_with_a_reused_id_is_still_sent(indexer, clock, tmp_path):
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store)
+    label(store, s.name)
+    [(first_id, *_)] = store.outbox_load(s.name, 10)
+    assert s.process_due() == 1
+    label(store, s.name, dict(FB, event_id="2"))
+    assert store.outbox_load(s.name, 10)[0][0] == first_id  # SQLite gives a deleted last row's id out again
+    clock.advance(2.0)
+    assert s.process_due() == 1 and store.outbox_count(s.name) == 0
+
+
+def test_newer_feedback_supersedes_queued_older_one(indexer, clock, tmp_path):
+    indexer.found = [0]  # the alert is not in the index at the first try
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store)
+    label(store, s.name)
+    assert s.process_due() == 0 and s.pending == 1
+    label(store, s.name, label="tp_failed")  # the analyst corrected the label
+    clock.advance(2.1)
+    assert s.process_due() == 1 and s.pending == 0 and store.outbox_count(s.name) == 0
+    [bulk] = indexer.bulks()
+    assert len(bulk["ndjson"]) == 2 and bulk["ndjson"][1]["script"]["params"]["feedback"]["label"] == "tp_failed"
+
+
+@pytest.mark.parametrize("feedback_first", [False, True])
+def test_judgment_and_feedback_keep_each_other(indexer, clock, tmp_path, feedback_first):
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store)
+    if feedback_first:
+        label(store, s.name)
+        assert s.process_due() == 1
+        s.write(REC)
+    else:
+        s.write(REC)
+        assert s.process_due() == 1
+        clock.advance(2.0)
+        label(store, s.name)
+    assert s.process_due() == 1 and s.pending == 0
+    doc = run_scripts(indexer.bulks())
+    assert doc["ai"]["verdict"] == "tp_failed" and doc["ai"]["feedback"] == FB["feedback"]
+
+
+def test_separate_index_mode_drops_feedback_rows(indexer, tmp_path):
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, store=store, write_to_alert=False)
+    label(store, s.name)  # queued while the output still wrote to alerts
+    assert s.process_due() == 0 and s.pending == 0 and indexer.requests == []
+    assert store.outbox_count(s.name) == 0
+
+
+def test_feedback_of_another_source_is_dropped(indexer, tmp_path):
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, store=store, sources={"wazuh"})
+    label(store, s.name, dict(FB, source="generic"))
+    assert s.process_due() == 0 and indexer.requests == [] and store.outbox_count(s.name) == 0
+
+
+def test_label_for_an_index_without_the_feedback_mapping_is_given_up_without_pausing(indexer, clock, tmp_path, caplog):
+    # Labels often go to old alerts in indices the new mapping was never applied to.
+    caplog.set_level(logging.WARNING)
+    indexer.item_status = [403] * 100
+    indexer.bulk_errors = [MAPPING_PUT] * 100
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store, max_wait_s=60)
+    label(store, s.name)
+    for _ in range(30):
+        s.process_due()
+        assert s.problem() is None
+        clock.advance(5)
+    assert s.pending == 0 and store.outbox_count(s.name) == 0 and s.stats()["given_up"] == 1
+    assert "indexer failing" not in caplog.text
+    assert caplog.text.count("lacks a mapping for a new ai field") == 1
+    assert "gave up on 1 label" in caplog.text
+    assert "wazuh-alerts-4.x-2026.11.18 lacks a field mapping (HTTP 403)" in caplog.text
+
+
+def test_labels_without_the_mapping_are_logged_once_per_index(indexer, clock, tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    indexer.item_status = [403, 403]
+    indexer.bulk_errors = [MAPPING_PUT, MAPPING_PUT]
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store)
+    label(store, s.name)
+    label(store, s.name, dict(FB, event_id="2"))
+    assert s.process_due() == 0 and s.pending == 2 and s.problem() is None
+    assert caplog.text.count("lacks a mapping for a new ai field") == 1
+    assert "2 labels could not be written" in caplog.text
+
+
+def test_judgment_without_its_mapping_pauses_even_when_labels_beside_it_are_written(indexer, clock, tmp_path):
+    indexer.item_status = [403, 200]
+    indexer.bulk_errors = [MAPPING_PUT]
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store)
+    s.write(REC)
+    label(store, s.name, dict(FB, event_id="2"))
+    assert s.process_due() == 1 and s.pending == 1 and s.problem() == "wazuh_indexer output failing"
+
+
+def test_label_changed_since_its_row_was_queued_is_not_sent(indexer, clock, tmp_path):
+    # The newer label's row was written and deleted, but deleting the old one failed.
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store)
+    label(store, s.name)
+    store.upsert_feedback("wazuh", FB["event_id"], "tp_failed", None, AT)
+    assert s.process_due() == 0 and indexer.requests == [] and store.outbox_count(s.name) == 0
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_label_given_under_a_bare_id_follows_it_to_the_full_id(indexer, clock, tmp_path, changed):
+    # The label came before the judgment, under the bare id; the judgment moved it to id@manager.
+    store = Store(tmp_path / "s.db")
+    s = sink(indexer, clock=clock, store=store)
+    label(store, s.name)
+    full = f"{FB['event_id']}@node-1"
+    store.rekey_feedback("wazuh", FB["event_id"], full)
+    if changed:  # then the analyst corrected it under the full id
+        label(store, s.name, dict(FB, event_id=full), label="tp_failed")
+    assert s.process_due() == 1 and store.outbox_count(s.name) == 0
+    [bulk] = indexer.bulks()
+    assert [a["script"]["params"]["feedback"]["label"] for a in bulk["ndjson"][1::2]] == (
+        ["tp_failed"] if changed else ["fp"])

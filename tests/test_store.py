@@ -181,7 +181,7 @@ def _user_version(path) -> int:
 
 def test_new_db_gets_schema_version(tmp_path):
     Store(tmp_path / "s.db").close()
-    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 5
+    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 6
 
 
 def test_unversioned_db_is_adopted(tmp_path):
@@ -381,7 +381,7 @@ def test_v2_db_gains_src_columns(tmp_path):
     con.commit()
     con.close()
     s = Store(db)
-    assert _user_version(db) == SCHEMA_VERSION == 5
+    assert _user_version(db) == SCHEMA_VERSION == 6
     assert s.claim_next(10)[0].event_id == "old"
     assert s.src_alert_count("203.0.113.5", T, 300) == 0
     s.enqueue("wazuh", "new", "1", {}, T, src_ip="203.0.113.5", alert_ts=T)
@@ -404,7 +404,7 @@ def test_schema_3_database_gets_level_and_keeps_pending(tmp_path):
     con.commit()
     con.close()
     s = Store(db)
-    assert _user_version(db) == SCHEMA_VERSION == 5
+    assert _user_version(db) == SCHEMA_VERSION == 6
     s.enqueue("wazuh", "c", "1", {}, T, src_ip="198.51.100.1", level=3)
     assert [q.event_id for q in s.claim_next(5)] == ["c", "b", "a"]
 
@@ -433,7 +433,7 @@ def test_schema_4_database_gains_reason_columns(tmp_path):
     con.commit()
     con.close()
     s = Store(db)
-    assert _user_version(db) == SCHEMA_VERSION == 5
+    assert _user_version(db) == SCHEMA_VERSION == 6
     old = s.get_judgment("generic", "e1")
     assert (old.verdict, old.judge_version, old.policy_rule, old.reason) == ("fp", "v1", None, None)
     s.save_judgment(dataclasses.replace(rec("e2"), policy_rule="attack_blocked", reason="x -> tp_failed"))
@@ -446,3 +446,42 @@ def test_unencodable_src_ip_is_not_kept(tmp_path):
     s = Store(tmp_path / "s.db")
     assert s.enqueue("wazuh", "a", "1", {}, T, src_ip="203.0.113.5\ud800", alert_ts=T) is True
     assert s.claim_next(1)[0].event_id == "a"
+
+
+def test_schema_5_database_gains_outbox_kind(tmp_path):
+    db = tmp_path / "s.db"
+    con = sqlite3.connect(db)
+    con.executescript(V0_SCHEMA)
+    for col in ("alert_time", "judge_version", "policy_rule", "reason"):
+        con.execute(f"ALTER TABLE judgments ADD COLUMN {col} TEXT")
+    for col, kind in (("src_ip", "TEXT"), ("alert_ts", "TEXT"), ("level", "INTEGER")):
+        con.execute(f"ALTER TABLE events ADD COLUMN {col} {kind}")
+    con.execute("CREATE TABLE outbox (id INTEGER PRIMARY KEY, sink TEXT NOT NULL, record TEXT NOT NULL, "
+                "added_at REAL NOT NULL)")
+    con.execute("INSERT INTO outbox (sink, record, added_at) VALUES ('ix', '{\"event_id\": \"e1\"}', 1.0)")
+    con.execute("PRAGMA user_version = 5")
+    con.commit()
+    con.close()
+    s = Store(db)
+    assert _user_version(db) == SCHEMA_VERSION == 6
+    assert s.outbox_load("ix", 10) == [(1, {"event_id": "e1"}, 1.0, "judgment")]  # queued before kinds existed
+    s.close()
+    Store(db).close()  # opening again is a no-op
+
+
+def test_outbox_kinds_load_apart(tmp_path):
+    s = Store(tmp_path / "s.db")
+    s.outbox_add("ix", {"event_id": "e1"}, 1.0)
+    s.upsert_feedback("generic", "e1", "fp", None, T0, outbox=[("ix", {"event_id": "e1", "feedback": {}})])
+    assert [k for *_, k in s.outbox_load("ix", 10)] == ["judgment", "feedback"]
+    assert [r["event_id"] for _, r, _, _ in s.outbox_load("ix", 10, kind="feedback")] == ["e1"]
+    assert len(s.outbox_load("ix", 10, kind="judgment")) == 1 and s.outbox_load("other", 10) == []
+
+
+def test_feedback_and_its_outbox_rows_are_one_transaction(tmp_path):
+    s = Store(tmp_path / "s.db")
+    s.upsert_feedback("generic", "e1", "fp", None, T0, outbox=[("a", {"x": 1}), ("b", {"x": 2})])
+    assert s.feedback_label("generic", "e1") == "fp" and s.outbox_count("a") == s.outbox_count("b") == 1
+    with pytest.raises(TypeError):
+        s.upsert_feedback("generic", "e2", "fp", None, T0, outbox=[("a", {"x": 3}), ("b", {"bad": object()})])
+    assert s.feedback_label("generic", "e2") is None and s.outbox_count("a") == 1

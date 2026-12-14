@@ -79,6 +79,43 @@ def test_cli_modes_and_feedback(tmp_path, llm_stub, capsys):
     assert main(["modes", "history", "--config", str(cfgp)]) == 0 and "set_mode" in capsys.readouterr().out
 
 
+def test_feedback_import_uses_the_only_source(tmp_path, llm_stub, capsys):
+    cfgp = write_cfg(tmp_path, llm_stub.url)
+    csvp = tmp_path / "fb.csv"
+    csvp.write_text("event_id,label\ne1,fp\n", encoding="utf-8")
+    assert main(["feedback", "import", "--config", str(cfgp), str(csvp)]) == 0
+    assert "Imported 1 label" in capsys.readouterr().out
+
+
+def test_feedback_import_queues_labels_for_the_indexer_without_its_password(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("SIEM_WITH_LLM_INDEXER_PASSWORD", raising=False)
+    cfgp = tmp_path / "cfg.yaml"
+    cfgp.write_text(
+        "llm: {base_url: 'http://127.0.0.1:9'}\n"
+        f"question_pack: '{(ROOT / 'question_packs' / 'web.yaml').as_posix()}'\n"
+        f"sources: {{generic: '{(ROOT / 'mappings' / 'generic.yaml').as_posix()}', "
+        f"wazuh: '{(ROOT / 'mappings' / 'wazuh.yaml').as_posix()}'}}\n"
+        "service: {db_path: s.db}\n"
+        "outputs: [{type: wazuh_indexer, url: 'https://192.0.2.10:9200', username: siem-with-llm}]\n",
+        encoding="utf-8")
+    csvp = tmp_path / "discover.csv"
+    csvp.write_text("ai.feedback_key,id,manager.name,rule.id,label\n"
+                    "wazuh:1793610025.112971@node-1,1793610025.112971,node-1,31103,fp\n"
+                    "-,1793610026.1,node-1,31103,tp_failed\n"
+                    "generic:e1,,,1,fp\n"
+                    "-,1793610027.5,node-1,31103,\n", encoding="utf-8")
+    assert main(["feedback", "import", "--config", str(cfgp), str(csvp), "--source", "wazuh"]) == 0
+    out = capsys.readouterr().out
+    assert "Imported 3 labels" in out and "1 row without a label skipped" in out
+    assert "2 labels queued for the Wazuh indexer" in out
+    s = Store(tmp_path / "s.db")
+    # The output writes the sources whose mapping is for Wazuh alerts, so not generic.
+    rows = s.outbox_load("wazuh_indexer:192.0.2.10:9200", 10)
+    assert [r["event_id"] for _, r, _, _ in rows] == ["1793610025.112971@node-1", "1793610026.1@node-1"]
+    assert s.feedback_label("generic", "e1") == "fp"
+    s.close()
+
+
 def test_serve_refuses_remote_without_key(tmp_path, llm_stub, capsys, monkeypatch):
     monkeypatch.delenv("SIEM_WITH_LLM_INGEST_KEY", raising=False)
     assert main(["serve", "--config", str(write_cfg(tmp_path, llm_stub.url, host="0.0.0.0"))]) == 2

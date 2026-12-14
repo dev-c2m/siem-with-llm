@@ -10,7 +10,7 @@ import json
 import logging
 import socket
 import socketserver
-from collections.abc import Callable, Mapping as MappingABC
+from collections.abc import Callable, Mapping as MappingABC, Sequence
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
@@ -21,7 +21,7 @@ from .mapping import Mapping, normalize
 from .metrics import Counters, render_prometheus
 from .models import DEFAULT_VERDICT_LABELS, LABELS
 from .modes import RuleModes
-from .outputs import output_record
+from .outputs import FeedbackTarget, output_record
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -82,7 +82,8 @@ class ServiceApp:
     def __init__(self, store: Store, mappings: dict[str, Mapping], modes: RuleModes, counters: Counters,
                  api_key: str | None, max_body_bytes: int = 1_000_000, max_queue: int = 10000,
                  now: Callable[[], datetime] = _utcnow,
-                 verdict_labels: dict[str, str] = DEFAULT_VERDICT_LABELS, monitor=None):
+                 verdict_labels: dict[str, str] = DEFAULT_VERDICT_LABELS, monitor=None,
+                 feedback_targets: Sequence[FeedbackTarget] = ()):
         self.store = store
         self.mappings = mappings
         self.modes = modes
@@ -94,6 +95,7 @@ class ServiceApp:
         self.verdict_labels = verdict_labels
         # problems() -> list[str], gauges() -> dict, optionally counters() -> dict; see service.ServiceMonitor
         self.monitor = monitor
+        self.feedback_targets = feedback_targets  # indexer outputs that write labels into the alerts
 
     def access(self, headers: MappingABC[str, str]) -> str:
         """Returns "ok", "unauthorized" (missing or wrong key) or "forbidden" (browser request to a keyless service)."""
@@ -230,7 +232,7 @@ class ServiceApp:
         missed = 0
         demoted: list[str] = []
         for source, event_id, label, analyst in checked:
-            r = record_feedback(self.store, self.modes, source, event_id, label, analyst, now)
+            r = record_feedback(self.store, self.modes, source, event_id, label, analyst, now, self.feedback_targets)
             missed += r.missed_tp
             if r.demoted:
                 rec = self.store.get_judgment(source, event_id)

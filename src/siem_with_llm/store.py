@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -73,7 +74,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY,
     sink TEXT NOT NULL,
     record TEXT NOT NULL,
-    added_at REAL NOT NULL
+    added_at REAL NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'judgment'
 );
 CREATE INDEX IF NOT EXISTS outbox_sink ON outbox (sink, id);
 CREATE TABLE IF NOT EXISTS feedback (
@@ -91,9 +93,10 @@ CREATE TABLE IF NOT EXISTS feedback (
 _LATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS events_src ON events (src_ip, alert_ts);
 CREATE INDEX IF NOT EXISTS events_src_done ON events (received_at) WHERE status = 'done' AND src_ip IS NOT NULL;
+CREATE INDEX IF NOT EXISTS outbox_kind ON outbox (sink, kind, id);
 """
 
-SCHEMA_VERSION = 5  # PRAGMA user_version; 0 is a database from before versions existed
+SCHEMA_VERSION = 6  # PRAGMA user_version; 0 is a database from before versions existed
 PRUNE_CHUNK = 10000  # rows per transaction, so ingest is never blocked for long
 _LEVEL_MIN, _LEVEL_MAX = -(2**31), 2**31 - 1  # a rule level outside this is kept as unknown
 _UNKNOWN_LEVEL = _LEVEL_MIN - 1  # sorts below every known level
@@ -203,6 +206,8 @@ class Store:
                               ("level", "INTEGER")):  # schema 3
                 if col not in event_cols:
                     self._db.execute(f"ALTER TABLE events ADD COLUMN {col} {kind}")
+            if "kind" not in {r["name"] for r in self._db.execute("PRAGMA table_info(outbox)")}:  # schema 6
+                self._db.execute("ALTER TABLE outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'judgment'")
             self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except BaseException:
             self._db.execute("ROLLBACK")
@@ -414,10 +419,16 @@ class Store:
         return [{"at": datetime.fromisoformat(r["at"]), "actor": r["actor"], "action": r["action"],
                  "source": r["source"], "rule_id": r["rule_id"], "detail": json.loads(r["detail"])} for r in rows]
 
-    def upsert_feedback(self, source: str, event_id: str, label: str, analyst: str | None, at: datetime) -> None:
-        self._tx(lambda db: db.execute(
-            "INSERT OR REPLACE INTO feedback (source, event_id, label, analyst, received_at) VALUES (?, ?, ?, ?, ?)",
-            (source, event_id, label, analyst, at.isoformat())))
+    def upsert_feedback(self, source: str, event_id: str, label: str, analyst: str | None, at: datetime,
+                        outbox: Sequence[tuple[str, dict]] = ()) -> None:
+        """Saves the label, and in the same transaction queues each (sink, record) for an indexer output to write."""
+        def run(db):
+            db.execute("INSERT OR REPLACE INTO feedback (source, event_id, label, analyst, received_at) "
+                       "VALUES (?, ?, ?, ?, ?)", (source, event_id, label, analyst, at.isoformat()))
+            for sink, record in outbox:
+                db.execute("INSERT INTO outbox (sink, record, added_at, kind) VALUES (?, ?, ?, 'feedback')",
+                           (sink, json.dumps(record), at.timestamp()))
+        self._tx(run)
 
     def feedback_label(self, source: str, event_id: str) -> str | None:
         rows = self._query("SELECT label FROM feedback WHERE source = ? AND event_id = ?", (source, event_id))
@@ -428,9 +439,15 @@ class Store:
         return self._tx(lambda db: db.execute("INSERT INTO outbox (sink, record, added_at) VALUES (?, ?, ?)",
                                               (sink, json.dumps(record), added_at)).lastrowid)
 
-    def outbox_load(self, sink: str, limit: int) -> list[tuple[int, dict, float]]:
-        rows = self._query("SELECT id, record, added_at FROM outbox WHERE sink = ? ORDER BY id LIMIT ?", (sink, limit))
-        return [(r["id"], json.loads(r["record"]), r["added_at"]) for r in rows]
+    def outbox_load(self, sink: str, limit: int, kind: str | None = None) -> list[tuple[int, dict, float, str]]:
+        """(id, record, added_at, kind) in the order they were added; only one kind if given."""
+        if kind is None:
+            rows = self._query("SELECT id, record, added_at, kind FROM outbox WHERE sink = ? ORDER BY id LIMIT ?",
+                               (sink, limit))
+        else:
+            rows = self._query("SELECT id, record, added_at, kind FROM outbox WHERE sink = ? AND kind = ? "
+                               "ORDER BY id LIMIT ?", (sink, kind, limit))
+        return [(r["id"], json.loads(r["record"]), r["added_at"], r["kind"]) for r in rows]
 
     def outbox_delete(self, ids: list[int]) -> None:
         if ids:
@@ -444,6 +461,13 @@ class Store:
         rows = self._query("SELECT event_id FROM judgments WHERE source = ? AND event_id >= ? AND event_id < ? "
                            "ORDER BY event_id", (source, bare_id + "@", bare_id + "A"))  # "A" follows "@"
         return [r["event_id"] for r in rows]
+
+    def scoped_feedback_labels(self, source: str, bare_id: str, sep: str) -> list[str]:
+        """Labels of "<bare_id><sep>..." event ids, e.g. a label given under the bare id and moved there."""
+        prefix = f"{bare_id}{sep}"
+        rows = self._query("SELECT label FROM feedback WHERE source = ? AND substr(event_id, 1, ?) = ?",
+                           (source, len(prefix), prefix))
+        return [r["label"] for r in rows]
 
     def rekey_feedback(self, source: str, old_id: str, new_id: str) -> None:
         self._tx(lambda db: db.execute("UPDATE OR IGNORE feedback SET event_id = ? WHERE source = ? AND event_id = ?",

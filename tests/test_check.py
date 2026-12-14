@@ -15,6 +15,26 @@ ROOT = Path(__file__).parents[1]
 ALERT_INDEX = "wazuh-alerts-4.x-2026.12.09"
 
 
+def _template_fields(props, prefix="ai."):
+    out = {}
+    for name, spec in props.items():
+        if "properties" in spec:
+            out.update(_template_fields(spec["properties"], f"{prefix}{name}."))
+        else:
+            out[f"{prefix}{name}"] = spec
+    return out
+
+
+AI_TEMPLATE = json.loads((ROOT / "integrations" / "wazuh" / "ai-template.json").read_text(encoding="utf-8"))
+AI_FIELDS = _template_fields(AI_TEMPLATE["mappings"]["properties"]["ai"]["properties"])
+
+
+def field_mappings(index, leave_out=()):
+    """GET <index>/_mapping/field/ai.* of an index that maps the template's fields but `leave_out`."""
+    return {index: {"mappings": {name: {"full_name": name, "mapping": {name.rsplit(".", 1)[1]: spec}}
+                                 for name, spec in AI_FIELDS.items() if name not in leave_out}}}
+
+
 def security_error(permission):
     cause = {"type": "security_exception",
              "reason": f"no permissions for [{permission}] and User [name=siem-with-llm, backend_roles=[]]"}
@@ -35,6 +55,7 @@ class Indexer:
         self.bulk = (200, {"errors": True, "items": [{"update": {
             "_index": ALERT_INDEX, "_id": "x", "status": 404,
             "error": {"type": "document_missing_exception", "reason": "[x]: document missing"}}}]})
+        self.fields = (200, field_mappings(ALERT_INDEX))
         me = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -48,6 +69,8 @@ class Indexer:
                     status, out = me.msearch
                 elif self.path.startswith("/_bulk"):
                     status, out = me.bulk
+                elif "/_mapping/field/" in self.path:
+                    status, out = me.fields
                 else:
                     status, out = 404, {"error": "no handler"}
                 body = json.dumps(out).encode()
@@ -201,13 +224,15 @@ def test_check_reports_model_and_slots_for_auto_concurrency(tmp_path, llm_stub):
 def test_check_indexer_ok_sends_harmless_requests(tmp_path, llm_stub, indexer):
     r = results(write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer)), env={"IDX_PW": "pw"})
     name = f"indexer {indexer.host}"
-    assert [r[f"{name} {k}"].status for k in ("password", "login", "search", "write")] == ["OK"] * 4
-    auth, search, bulk = indexer.requests
+    assert [r[f"{name} {k}"].status for k in ("password", "login", "search", "write", "ai mapping")] == ["OK"] * 5
+    auth, search, bulk, fields = indexer.requests
+    assert fields["method"] == "GET" and fields["path"] == "/wazuh-alerts-4.x-*/_mapping/field/ai.*"
     assert auth["method"] == "GET" and auth["path"] == "/_plugins/_security/authinfo"
     assert auth["headers"]["Authorization"] == "Basic " + base64.b64encode(b"siem-with-llm:pw").decode()
     assert search["path"] == "/_msearch" and search["ndjson"] == [
         {"index": "wazuh-alerts-4.x-*", "ignore_unavailable": True, "allow_no_indices": True},
-        {"query": {"match_all": {}}, "size": 1, "_source": False}]
+        {"query": {"match_all": {}}, "size": 1, "_source": False,
+         "sort": [{"timestamp": {"order": "desc", "unmapped_type": "date"}}]}]  # the newest alert's index
     head, action = bulk["ndjson"]
     assert bulk["path"].startswith("/_bulk")
     assert head["update"]["_index"] == ALERT_INDEX and head["update"]["_id"].startswith("siem-with-llm-check-")
@@ -219,7 +244,7 @@ def test_check_indexer_missing_password_fails(tmp_path, llm_stub, indexer):
     r = results(write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer)))
     name = f"indexer {indexer.host}"
     assert r[f"{name} password"].status == "FAIL" and "IDX_PW" in r[f"{name} password"].detail
-    assert [r[f"{name} {k}"].status for k in ("login", "search", "write")] == ["SKIP"] * 3
+    assert [r[f"{name} {k}"].status for k in ("login", "search", "write", "ai mapping")] == ["SKIP"] * 4
     assert indexer.requests == []
 
 
@@ -228,7 +253,7 @@ def test_check_indexer_wrong_password(tmp_path, llm_stub, indexer):
     r = results(write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer)), env={"IDX_PW": "bad"})
     name = f"indexer {indexer.host}"
     assert r[f"{name} login"].status == "FAIL" and "wrong username or password" in r[f"{name} login"].detail
-    assert [r[f"{name} {k}"].status for k in ("search", "write")] == ["SKIP"] * 2
+    assert [r[f"{name} {k}"].status for k in ("search", "write", "ai mapping")] == ["SKIP"] * 3
     assert len(indexer.requests) == 1
 
 
@@ -281,9 +306,69 @@ def test_check_indexer_separate_index_skips_write(tmp_path, llm_stub, indexer):
     out = indexer_output(indexer, write_to_alert=False)
     r = results(write_cfg(tmp_path, llm_stub.url, outputs=out), env={"IDX_PW": "pw"})
     name = f"indexer {indexer.host}"
-    assert r[f"{name} login"].status == "OK" and f"{name} search" not in r
+    assert r[f"{name} login"].status == "OK" and f"{name} search" not in r and f"{name} ai mapping" not in r
     assert r[f"{name} write"].status == "SKIP" and "siem-with-llm-judgments" in r[f"{name} write"].detail
     assert [q["path"] for q in indexer.requests] == ["/_plugins/_security/authinfo"]
+
+
+def test_check_indexer_ai_mapping_missing_fields_fail(tmp_path, llm_stub, indexer):
+    # An upgrade added fields, and the mapping was not applied again to the existing indices.
+    new = ("ai.feedback.label", "ai.feedback.at", "ai.feedback_key")
+    indexer.fields = (200, {**field_mappings("wazuh-alerts-4.x-2026.12.08", leave_out=new),
+                            **field_mappings("wazuh-alerts-4.x-2026.12.09", leave_out=new),
+                            **field_mappings("wazuh-alerts-4.x-2026.12.10"),
+                            "wazuh-alerts-4.x-2026.01.01": {"mappings": {}}})
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer)), env={"IDX_PW": "pw"})
+    res = r[f"indexer {indexer.host} ai mapping"]
+    assert res.status == "FAIL"
+    assert res.detail.startswith("wazuh-alerts-4.x-2026.12.09 lacks ai.feedback.at, ai.feedback.label, "
+                                 "ai.feedback_key; 2 other indices also lack ai fields")
+    assert "ai-mapping.json" in res.detail and "HTTP 403" in res.detail
+
+
+def test_check_indexer_ai_mapping_follows_the_question_pack(tmp_path, llm_stub, indexer):
+    pack = yaml.safe_load((ROOT / "question_packs" / "web.yaml").read_text(encoding="utf-8"))
+    pack["questions"].append(dict(pack["questions"][0], key="exfil"))
+    pack_path = tmp_path / "pack.yaml"
+    pack_path.write_text(yaml.safe_dump(pack), encoding="utf-8")
+    path = write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer), question_pack=str(pack_path))
+    res = results(path, env={"IDX_PW": "pw"})[f"indexer {indexer.host} ai mapping"]
+    assert res.status == "FAIL" and "lacks ai.probs.exfil;" in res.detail
+    assert "ai.probs.exfil is not in the shipped mapping: add them under ai in ai-mapping.json" in res.detail
+
+
+def test_check_indexer_ai_mapping_only_older_indices_lacking_warns(tmp_path, llm_stub, indexer):
+    # Judgments go to the newest alert's index; older ones lose only the labels for their alerts.
+    new = ("ai.feedback.label", "ai.feedback.at")
+    indexer.fields = (200, {**field_mappings("wazuh-alerts-4.x-2026.12.07", leave_out=new),
+                            **field_mappings("wazuh-alerts-4.x-2026.12.08", leave_out=new),
+                            **field_mappings(ALERT_INDEX)})
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer)), env={"IDX_PW": "pw"})
+    res = r[f"indexer {indexer.host} ai mapping"]
+    assert res.status == "WARN"  # does not fail the run
+    assert res.detail.startswith(f"{ALERT_INDEX} maps every ai field, but 2 older indices "
+                                 "(e.g. wazuh-alerts-4.x-2026.12.07) lack ai.feedback.at, ai.feedback.label: labels")
+    assert "ai-mapping.json" in res.detail and "not in the shipped mapping" not in res.detail
+
+
+def test_check_indexer_ai_mapping_without_alerts_looks_at_the_newest_index_by_name(tmp_path, llm_stub, indexer):
+    indexer.msearch = (200, {"responses": [{"hits": {"hits": []}}]})
+    indexer.fields = (200, {**field_mappings("wazuh-alerts-4.x-2026.12.08"),
+                            **field_mappings("wazuh-alerts-4.x-2026.12.10", leave_out=("ai.reason",))})
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer)), env={"IDX_PW": "pw"})
+    res = r[f"indexer {indexer.host} ai mapping"]
+    assert res.status == "FAIL" and res.detail.startswith("wazuh-alerts-4.x-2026.12.10 lacks ai.reason;")
+
+
+def test_check_indexer_ai_mapping_unreadable_skips(tmp_path, llm_stub, indexer):
+    indexer.fields = (403, security_error("indices:admin/mappings/fields/get"))
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer)), env={"IDX_PW": "pw"})
+    res = r[f"indexer {indexer.host} ai mapping"]
+    assert res.status == "SKIP" and "indices:admin/mappings/fields/get" in res.detail
+    indexer.fields = (200, {})
+    r = results(write_cfg(tmp_path, llm_stub.url, outputs=indexer_output(indexer)), env={"IDX_PW": "pw"})
+    res = r[f"indexer {indexer.host} ai mapping"]
+    assert res.status == "SKIP" and "no index" in res.detail
 
 
 def test_check_never_prints_secrets(tmp_path, llm_stub, indexer, capsys, monkeypatch):

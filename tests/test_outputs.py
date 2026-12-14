@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from siem_with_llm.outputs import JsonlSink, SyslogSink, build_sinks, output_record
+from siem_with_llm.outputs import (FeedbackTarget, JsonlSink, SyslogSink, ai_fields, build_sinks, feedback_targets,
+                                   indexer_sink_name, output_record)
 from siem_with_llm.store import JudgmentRecord
 
 T0 = datetime(2026, 11, 18, tzinfo=timezone.utc)
@@ -18,9 +19,28 @@ def test_output_record_fields():
     r = output_record(REC)
     assert set(r) == {"event_id", "source", "rule_id", "verdict", "confidence", "ai_action", "risk_score",
                       "mode", "probs", "model", "judged_at", "verdict_label", "alert_time", "policy_rule",
-                      "reason"}
+                      "reason", "feedback_key"}
     assert r["judged_at"] == "2026-11-18T00:00:00Z" and r["confidence"] == 0.9877 and r["probs"]["success"] is None
     assert r["policy_rule"] is None and r["reason"] is None  # a judgment saved before reasons existed
+
+
+def test_output_record_has_the_feedback_key():
+    assert output_record(REC)["feedback_key"] == "generic:e1"
+    scoped = dataclasses.replace(REC, source="wazuh", event_id="1793610025.112971@node-1")
+    assert output_record(scoped)["feedback_key"] == "wazuh:1793610025.112971@node-1"
+    assert ai_fields(output_record(REC))["feedback_key"] == "generic:e1"  # reaches the alert as ai.feedback_key
+
+
+def test_feedback_targets_are_alert_writing_indexer_outputs():
+    from siem_with_llm.wazuh_indexer import WazuhIndexerSink
+    specs = [{"type": "jsonl", "path": "j.jsonl"},
+             {"type": "wazuh_indexer", "url": "https://192.0.2.10:9200", "username": "u", "sources": ["wazuh"]},
+             {"type": "wazuh_indexer", "url": "https://192.0.2.11", "username": "u", "write_to_alert": False}]
+    assert feedback_targets(specs) == [FeedbackTarget("wazuh_indexer:192.0.2.10:9200", frozenset({"wazuh"}))]
+    # The outbox rows must carry the name the running sink loads them by.
+    sink = WazuhIndexerSink("https://192.0.2.10:9200", "u", "pw", start_thread=False)
+    assert indexer_sink_name("https://192.0.2.10:9200") == sink.name
+    assert FeedbackTarget("x", None).wants("any") and not FeedbackTarget("x", frozenset({"a"})).wants("b")
 
 
 def test_output_record_carries_the_reason():

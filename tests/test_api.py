@@ -114,6 +114,23 @@ def test_feedback_and_judgment_lookup(tmp_path):
     assert st == 200 and "siem_with_llm_queue_pending 0" in text
 
 
+def test_feedback_is_queued_for_the_indexer(tmp_path):
+    from siem_with_llm.outputs import FeedbackTarget
+    app, s, _ = make(tmp_path, feedback_targets=[FeedbackTarget("wazuh_indexer:a:9200", None)])
+    st, out = call(app, "POST", "/v1/feedback",
+                   {"source": "generic", "event_id": "e1", "label": "fp", "analyst": "analyst1"})
+    assert st == 200 and out == {"recorded": 1, "missed_tp": 0, "demoted": []}
+    [(_, rec, _, kind)] = s.outbox_load("wazuh_indexer:a:9200", 10)
+    assert kind == "feedback" and rec["feedback"] == {"label": "fp", "at": "2026-11-18T00:00:00Z"}
+    assert "analyst1" not in json.dumps(rec)
+
+
+def test_judgment_lookup_has_the_feedback_key(tmp_path):
+    app, s, _ = make(tmp_path)
+    s.save_judgment(JudgmentRecord("generic", "a/1", "1", "fp", 0.99, "none", 0, "observe", {}, "fake", 1.0, T0))
+    assert call(app, "GET", "/v1/judgments/generic/a%2F1")[1]["feedback_key"] == "generic:a/1"
+
+
 def test_judgment_lookup_says_why(tmp_path):
     app, s, _ = make(tmp_path)
     s.save_judgment(JudgmentRecord("generic", "new", "1", "fp", 0.99, "none", 0, "observe", {}, "fake", 1.0, T0,

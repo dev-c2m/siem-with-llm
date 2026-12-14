@@ -37,7 +37,7 @@ from .modes import AUDIT_ACTIONS, RuleModes
 from .policy import is_blocked
 from .prompt import build_messages
 from .questions import PackError, QuestionPack, load_pack
-from .service import Service, build_enricher, build_judge, open_store
+from .service import Service, build_enricher, build_judge, feedback_targets_for, open_store
 from .store import SchemaError
 
 
@@ -267,16 +267,36 @@ def cmd_modes_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
 def cmd_feedback_import(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config))
+    source = args.source
+    if source is None and len(cfg.sources) == 1:
+        source = next(iter(cfg.sources))
+    targets = feedback_targets_for(cfg)
     store, modes = _rule_modes(cfg)
     try:
         r = import_feedback_csv(Path(args.csv), store, modes, datetime.now(timezone.utc),
-                                default_source=args.source)
+                                default_source=source, sources=cfg.sources, targets=targets)
     finally:
         store.close()
-    print(f"Imported {r.n} labels ({r.matched} matched a judgment, {r.missed_tp} missed true positives, "
+    print(f"Imported {_plural(r.n, 'label')} ({r.matched} matched a judgment, {r.missed_tp} missed true positives, "
           f"{r.demoted} rules demoted)")
+    if r.skipped:
+        print(f"{_plural(r.skipped, 'row')} without a label skipped")
+    if r.duplicates:
+        print(f"{_plural(r.duplicates, 'row')} repeating an earlier row's alert and label skipped")
+    if r.unmatched_ids:
+        print(f"warning: {_plural(r.unmatched_ids, 'row')} named by the id column matched no judgment. Those "
+              "alerts may not be judged yet (e.g. below the level that is judged), or, if the CSV was opened in "
+              "Excel, it may have cut the ids to 15 digits (1793610025.112971 becomes 1793610025.11297); then "
+              "export from Discover again and import it unopened, or export ai.feedback_key", file=sys.stderr)
+    if r.queued:
+        print(f"{_plural(r.queued, 'label')} queued for the Wazuh indexer: the service writes them into the alerts "
+              "while it runs, or when it starts next")
     return 0
 
 
@@ -432,10 +452,13 @@ def _parser() -> argparse.ArgumentParser:
 
     f = sub.add_parser("feedback", help="analyst feedback (ground-truth labels)")
     fsub = f.add_subparsers(dest="feedback_command", required=True)
-    fi = fsub.add_parser("import", help="import a CSV (columns: event_id, label, optional source, analyst)")
+    fi = fsub.add_parser("import", help="import a CSV with a label column and one of: ai.feedback_key, event_id "
+                                        "(optional source, analyst), or Wazuh's id and manager.name; a CSV "
+                                        "exported from Discover works once a label column is added")
     fi.add_argument("--config", required=True)
     fi.add_argument("csv")
-    fi.add_argument("--source", help="source to use when the CSV has no source column")
+    fi.add_argument("--source", help="source of rows without a feedback key or source column "
+                                     "(default: the only source)")
     fi.set_defaults(func=cmd_feedback_import)
 
     mp = sub.add_parser("mapping", help="mapping files")
