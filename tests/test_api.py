@@ -290,3 +290,15 @@ def test_out_of_range_level_is_queued_as_unknown(tmp_path):
     st, out = call(app, "POST", "/v1/events/generic", dict(EV, level=1e30))
     assert st == 202 and out["accepted"] == 1
     assert _queued_level(s, "e1") is None
+
+
+def test_http_server_does_not_look_up_its_own_name(tmp_path, monkeypatch):
+    def lookup(*args):
+        raise AssertionError(f"name lookup: {args}")
+
+    for name in ("getfqdn", "gethostbyaddr", "getnameinfo"):
+        monkeypatch.setattr(socket, name, lookup)
+    app, _, _ = make(tmp_path)
+    srv = make_http_server(app, "127.0.0.1", 0)
+    srv.server_close()
+    assert (srv.server_name, srv.server_port) == srv.server_address[:2]
