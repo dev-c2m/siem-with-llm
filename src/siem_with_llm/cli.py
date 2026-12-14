@@ -101,6 +101,8 @@ def _judgment_record(j: Judgment) -> dict:
         "confidence": round(d.confidence, 4),
         "ai_action": d.ai_action,
         "risk_score": d.risk_score,
+        "policy_rule": d.policy_rule,
+        "reason": d.reason,
         "probs": {k: (None if r.p_yes is None else round(r.p_yes, 4)) for k, r in j.probes.items()},
         "model": j.model,
         "latency_ms": round(j.latency_ms, 1),

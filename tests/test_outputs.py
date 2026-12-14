@@ -17,8 +17,17 @@ REC = JudgmentRecord("generic", "e1", "31103", "tp_failed", 0.987654, "none", 72
 def test_output_record_fields():
     r = output_record(REC)
     assert set(r) == {"event_id", "source", "rule_id", "verdict", "confidence", "ai_action", "risk_score",
-                      "mode", "probs", "model", "judged_at", "verdict_label", "alert_time"}
+                      "mode", "probs", "model", "judged_at", "verdict_label", "alert_time", "policy_rule",
+                      "reason"}
     assert r["judged_at"] == "2026-11-18T00:00:00Z" and r["confidence"] == 0.9877 and r["probs"]["success"] is None
+    assert r["policy_rule"] is None and r["reason"] is None  # a judgment saved before reasons existed
+
+
+def test_output_record_carries_the_reason():
+    r = output_record(dataclasses.replace(REC, policy_rule="attack_not_success",
+                                          reason="attack 0.99 >= 0.50, success 0.00 < 0.50 -> tp_failed"))
+    assert r["policy_rule"] == "attack_not_success"
+    assert r["reason"] == "attack 0.99 >= 0.50, success 0.00 < 0.50 -> tp_failed"
 
 
 def test_jsonl_sink_appends_utf8(tmp_path):

@@ -181,7 +181,7 @@ def _user_version(path) -> int:
 
 def test_new_db_gets_schema_version(tmp_path):
     Store(tmp_path / "s.db").close()
-    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 4
+    assert _user_version(tmp_path / "s.db") == SCHEMA_VERSION == 5
 
 
 def test_unversioned_db_is_adopted(tmp_path):
@@ -381,7 +381,7 @@ def test_v2_db_gains_src_columns(tmp_path):
     con.commit()
     con.close()
     s = Store(db)
-    assert _user_version(db) == SCHEMA_VERSION == 4
+    assert _user_version(db) == SCHEMA_VERSION == 5
     assert s.claim_next(10)[0].event_id == "old"
     assert s.src_alert_count("203.0.113.5", T, 300) == 0
     s.enqueue("wazuh", "new", "1", {}, T, src_ip="203.0.113.5", alert_ts=T)
@@ -404,9 +404,42 @@ def test_schema_3_database_gets_level_and_keeps_pending(tmp_path):
     con.commit()
     con.close()
     s = Store(db)
-    assert _user_version(db) == SCHEMA_VERSION == 4
+    assert _user_version(db) == SCHEMA_VERSION == 5
     s.enqueue("wazuh", "c", "1", {}, T, src_ip="198.51.100.1", level=3)
     assert [q.event_id for q in s.claim_next(5)] == ["c", "b", "a"]
+
+
+def test_reason_round_trips_and_old_rows_have_none(tmp_path):
+    s = Store(tmp_path / "s.db")
+    s.save_judgment(dataclasses.replace(rec("e1"), policy_rule="not_attack", reason="attack 0.10 < 0.50 -> fp"))
+    s.save_judgment(rec("e2"))
+    got = s.get_judgment("generic", "e1")
+    assert (got.policy_rule, got.reason) == ("not_attack", "attack 0.10 < 0.50 -> fp")
+    old = s.get_judgment("generic", "e2")
+    assert old.policy_rule is None and old.reason is None
+
+
+def test_schema_4_database_gains_reason_columns(tmp_path):
+    db = tmp_path / "s.db"
+    con = sqlite3.connect(db)
+    con.executescript(V0_SCHEMA)
+    for col in ("alert_time", "judge_version"):
+        con.execute(f"ALTER TABLE judgments ADD COLUMN {col} TEXT")
+    for col, kind in (("src_ip", "TEXT"), ("alert_ts", "TEXT"), ("level", "INTEGER")):
+        con.execute(f"ALTER TABLE events ADD COLUMN {col} {kind}")
+    con.execute("INSERT INTO judgments VALUES ('generic','e1','1','fp',0.9,'none',10,'observe','{}','m',1.0,"
+                "'2026-11-18T00:00:00+00:00',NULL,'v1')")
+    con.execute("PRAGMA user_version = 4")
+    con.commit()
+    con.close()
+    s = Store(db)
+    assert _user_version(db) == SCHEMA_VERSION == 5
+    old = s.get_judgment("generic", "e1")
+    assert (old.verdict, old.judge_version, old.policy_rule, old.reason) == ("fp", "v1", None, None)
+    s.save_judgment(dataclasses.replace(rec("e2"), policy_rule="attack_blocked", reason="x -> tp_failed"))
+    assert s.get_judgment("generic", "e2").reason == "x -> tp_failed"
+    s.close()
+    Store(db).close()  # opening again is a no-op
 
 
 def test_unencodable_src_ip_is_not_kept(tmp_path):

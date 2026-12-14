@@ -2,7 +2,7 @@ import random
 
 import pytest
 
-from siem_with_llm.models import Alert, Enrichment, ProbeResult
+from siem_with_llm.models import NO_YES_NO_ERROR, Alert, Enrichment, ProbeResult
 from siem_with_llm.policy import PolicyConfig, decide
 
 CFG = PolicyConfig()
@@ -156,6 +156,14 @@ def test_non_finite_answers_are_unusable(key, p_yes, coverage):
     assert (d.verdict, d.ai_action) == ("uncertain", "prioritize") and d.risk_score >= 50
 
 
+def test_reason_for_a_non_finite_answer():
+    probes = P(0.99, 0.0, 0.0)
+    probes["attack"] = ProbeResult(p_yes=NAN, coverage=1.0, latency_ms=1.0)
+    assert _decide(probes).reason == "attack answer unusable: P(Yes) is not a number -> uncertain"
+    probes["attack"] = ProbeResult(p_yes=0.99, coverage=NAN, latency_ms=1.0)
+    assert _decide(probes).reason == "attack answer unusable: coverage is not a number -> uncertain"
+
+
 def test_non_finite_answers_on_a_block_exempt_source():
     probes = P(NAN, NAN, 0.0)
     d = decide(probes, A("deny"), EP, CFG, "observe", R())
@@ -168,3 +176,131 @@ def test_http_403_counts_as_blocked_by_default():
     cfg = PolicyConfig()
     assert is_blocked(Alert(event_id="e", source_siem="wazuh", rule_id="1", device_action="403"), cfg)
     assert not is_blocked(Alert(event_id="e", source_siem="wazuh", rule_id="1", device_action="200"), cfg)
+
+
+def _decide(probes, alert=None, enr=E, cfg=CFG):
+    return decide(probes, alert or A(), enr, cfg, "observe", R())
+
+
+@pytest.mark.parametrize("probes,alert,enr,rule,reason", [
+    (P(0.10, 0.0, 0.9), A("Blocked"), EP, "exempt_blocked",
+     "source IP is block-exempt and the device blocked it (blocked) -> block_exempt_check"),
+    (P(0.80, 0.0, 0.0), A(), EP, "exempt_attack",
+     "source IP is block-exempt, attack 0.80 >= 0.50 -> block_exempt_check"),
+    (P(0.99, 0.90, 0.0), A(), E, "attack_success", "attack 0.99 >= 0.50, success 0.90 >= 0.50 -> tp_success_suspect"),
+    (P(0.12, 0.0, 0.93), A(), E, "not_attack", "attack 0.12 < 0.50 -> fp"),
+    (P(0.99, 0.0, 0.99), A(), E, "attack_and_benign",
+     "attack 0.99 >= 0.50, success 0.00 < 0.50, benign 0.99 >= 0.70: both an attack and benign -> uncertain"),
+    (P(0.98, 0.05, 0.0), A("403"), E, "attack_blocked",
+     "attack 0.98 >= 0.50, success 0.05 < 0.50, benign 0.00 < 0.70, device blocked it (403) -> tp_failed"),
+    (P(0.99, 0.0, 0.0), A(), E, "attack_not_success",
+     "attack 0.99 >= 0.50, success 0.00 < 0.50, benign 0.00 < 0.70 -> tp_failed"),
+    (PF(0.99, 0.02, 0.0, 0.10), A(), E, "outcome_unknown",
+     "attack 0.99 >= 0.50, success 0.02 < 0.50, benign 0.00 < 0.70, failed 0.10 < 0.50 -> uncertain"),
+    (PF(0.99, 0.02, 0.0, 0.95), A(), E, "attack_failed",
+     "attack 0.99 >= 0.50, success 0.02 < 0.50, benign 0.00 < 0.70, failed 0.95 >= 0.50 -> tp_failed"),
+    (P(0.35, 0.0, 0.0), A(), E, "low_confidence",
+     "attack 0.35 < 0.50 -> fp; confidence 0.65 < min_confidence 0.70 -> uncertain"),
+    (P(0.60, 0.45, 0.10), A(), E, "low_confidence",
+     "attack 0.60 >= 0.50, success 0.45 < 0.50, benign 0.10 < 0.70 -> tp_failed; "
+     "confidence 0.55 < min_confidence 0.70 -> uncertain"),
+])
+def test_reason_names_the_branch_and_its_values(probes, alert, enr, rule, reason):
+    d = _decide(probes, alert, enr)
+    assert (d.policy_rule, d.reason) == (rule, reason)
+    assert d.reason.endswith(f"-> {d.verdict}")
+
+
+@pytest.mark.parametrize("probe,why", [
+    (None, "no answer"),
+    (ProbeResult(p_yes=None, coverage=0.0, latency_ms=1.0, error="connection error: refused"), "LLM error"),
+    (ProbeResult(p_yes=None, coverage=0.0, latency_ms=1.0, error=NO_YES_NO_ERROR), "no yes/no answer"),
+    (ProbeResult(p_yes=None, coverage=0.0, latency_ms=1.0), "no yes/no answer"),
+    (ProbeResult(p_yes=0.99, coverage=0.30, latency_ms=1.0), "coverage 0.30 < min_coverage 0.50"),
+])
+def test_reason_for_an_unusable_answer(probe, why):
+    probes = P(0.99, 0.0, 0.0)
+    if probe is None:
+        del probes["success"]
+    else:
+        probes["success"] = probe
+    d = _decide(probes)
+    assert d.verdict == "uncertain" and d.policy_rule == "unusable_answer"
+    assert d.reason == f"success answer unusable: {why} -> uncertain"
+
+
+def test_reason_for_an_unusable_failed_answer():
+    probes = PF(0.99, 0.02, 0.0, 0.95)
+    probes["failed"] = ProbeResult(p_yes=0.9, coverage=0.2, latency_ms=1.0)
+    d = _decide(probes)
+    assert (d.verdict, d.policy_rule) == ("uncertain", "unusable_failed_answer")
+    assert d.reason == ("attack 0.99 >= 0.50, success 0.02 < 0.50, benign 0.00 < 0.70, failed answer unusable: "
+                        "coverage 0.20 < min_coverage 0.50 -> uncertain")
+
+
+def test_reason_never_contains_the_llm_error_text():
+    # The reason reaches everyone who can read the indexer; a server error may echo a URL or a key.
+    error = "connection error: 198.51.100.7:8080 refused (marker-text)"
+    probes = PF(0.99, 0.02, 0.0, 0.95)
+    probes["attack"] = ProbeResult(p_yes=None, coverage=0.0, latency_ms=1.0, error=error)
+    probes["failed"] = ProbeResult(p_yes=None, coverage=0.0, latency_ms=1.0, error=error)
+    reason = _decide(probes).reason
+    assert reason == "attack answer unusable: LLM error -> uncertain"
+    probes["attack"] = ProbeResult(p_yes=0.99, coverage=1.0, latency_ms=1.0)
+    reason = _decide(probes).reason
+    assert reason.endswith("failed answer unusable: LLM error -> uncertain") and "marker" not in reason
+
+
+def test_reason_uses_the_configured_blocked_value():
+    cfg = PolicyConfig(blocked_actions=("Deny",))
+    d = _decide(P(0.98, 0.05, 0.0), A("  DENY "), E, cfg)
+    assert d.policy_rule == "attack_blocked" and "device blocked it (deny)" in d.reason
+    assert "DENY" not in d.reason
+
+
+def test_reason_names_an_empty_device_action():
+    cfg = PolicyConfig(blocked_actions=("",))  # a source whose blocks arrive with no action value
+    d = _decide(P(0.98, 0.05, 0.0), A(), E, cfg)
+    assert d.policy_rule == "attack_blocked" and "device blocked it (empty device action)" in d.reason
+    d = _decide(P(0.10, 0.0, 0.9), A(""), EP, cfg)
+    assert d.reason == ("source IP is block-exempt and the device blocked it (empty device action) "
+                        "-> block_exempt_check")
+
+
+def test_reason_shows_a_threshold_as_configured():
+    cfg = PolicyConfig(t_attack=0.555, min_coverage=0.005)
+    assert _decide(P(0.9, 0.9, 0.0), cfg=cfg).reason.startswith("attack 0.900 >= 0.555, ")
+    probes = P(0.9, 0.0, 0.0)
+    probes["success"] = ProbeResult(p_yes=0.5, coverage=0.001, latency_ms=1.0)
+    assert _decide(probes, cfg=cfg).reason == ("success answer unusable: coverage 0.001 < min_coverage 0.005 "
+                                               "-> uncertain")
+
+
+def test_reason_widens_numbers_that_would_look_equal():
+    # Confidence 0.6951 shown as 0.70 next to 0.70 would read as "0.70 < 0.70".
+    d = _decide(P(0.3049, 0.0, 0.0))
+    assert d.reason == "attack 0.30 < 0.50 -> fp; confidence 0.695 < min_confidence 0.700 -> uncertain"
+
+
+@pytest.mark.parametrize("value,threshold,expected", [
+    (0.98, 0.5, ("0.98", "0.50")),
+    (0.5, 0.5, ("0.50", "0.50")),          # equal: nothing to tell apart
+    (0.699, 0.7, ("0.699", "0.700")),
+    (0.69996, 0.7, ("0.69996", "0.7")),    # still equal at four digits: the exact values
+    (0.4999, 0.5, ("0.4999", "0.5000")),
+    (0.701, 0.7, ("0.701", "0.700")),
+    (0.9, 0.555, ("0.900", "0.555")),      # the threshold as configured, not rounded to 0.56
+    (0.001, 0.005, ("0.001", "0.005")),
+    (0.5, 0.123456, ("0.500000", "0.123456")),
+    (0.12345671, 0.1234567, ("0.12345671", "0.1234567")),  # more than six digits: the exact values
+    (0.1234567, 0.1234567, ("0.123457", "0.123457")),      # equal: nothing to tell apart
+])
+def test_number_pair(value, threshold, expected):
+    from siem_with_llm.policy import _number_pair
+    assert _number_pair(value, threshold) == expected
+
+
+def test_decision_defaults_keep_old_constructors_working():
+    from siem_with_llm.models import Decision
+    d = Decision("fp", 0.9, "none", 0)
+    assert (d.policy_rule, d.reason) == ("", "")

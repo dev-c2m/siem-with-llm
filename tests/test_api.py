@@ -114,6 +114,17 @@ def test_feedback_and_judgment_lookup(tmp_path):
     assert st == 200 and "siem_with_llm_queue_pending 0" in text
 
 
+def test_judgment_lookup_says_why(tmp_path):
+    app, s, _ = make(tmp_path)
+    s.save_judgment(JudgmentRecord("generic", "new", "1", "fp", 0.99, "none", 0, "observe", {}, "fake", 1.0, T0,
+                                   policy_rule="not_attack", reason="attack 0.01 < 0.50 -> fp"))
+    s.save_judgment(JudgmentRecord("generic", "old", "1", "fp", 0.99, "none", 0, "observe", {}, "fake", 1.0, T0))
+    rec = call(app, "GET", "/v1/judgments/generic/new")[1]
+    assert (rec["policy_rule"], rec["reason"]) == ("not_attack", "attack 0.01 < 0.50 -> fp")
+    rec = call(app, "GET", "/v1/judgments/generic/old")[1]
+    assert rec["policy_rule"] is None and rec["reason"] is None
+
+
 def test_unauthorized_body_is_never_read(tmp_path):
     app, _, _ = make(tmp_path)
     srv = make_http_server(app, "127.0.0.1", 0)

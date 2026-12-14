@@ -47,7 +47,7 @@ def output_record(rec: JudgmentRecord, labels: Mapping[str, str] = DEFAULT_VERDI
         "confidence": _round(rec.confidence), "ai_action": rec.ai_action, "risk_score": rec.risk_score,
         "mode": rec.mode, "probs": {k: _round(v) for k, v in rec.probs.items()}, "model": rec.model,
         "judged_at": _zulu(rec.judged_at), "verdict_label": labels.get(rec.verdict, rec.verdict),
-        "alert_time": _alert_zulu(rec.alert_time),
+        "alert_time": _alert_zulu(rec.alert_time), "policy_rule": rec.policy_rule, "reason": rec.reason,
     }
 
 

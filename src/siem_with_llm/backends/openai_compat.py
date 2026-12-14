@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from ..models import ProbeResult
+from ..models import NO_YES_NO_ERROR, ProbeResult
 
 # Bypass system proxies: alert content must not leak to a corporate proxy, and local servers stay reachable.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -118,5 +118,5 @@ class OpenAICompatBackend:
         total = p_yes + p_no
         if total <= 0.0:
             return ProbeResult(p_yes=None, coverage=0.0, latency_ms=latency_ms,
-                               error="no yes/no token in top_logprobs")
+                               error=NO_YES_NO_ERROR)
         return ProbeResult(p_yes=p_yes / total, coverage=total, latency_ms=latency_ms)

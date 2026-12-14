@@ -22,6 +22,8 @@ def test_template_covers_ai_fields():
     ai = tpl["mappings"]["properties"]["ai"]["properties"]
     assert set(ai) == set(ai_fields(rec))
     assert load("ai-mapping.json")["properties"]["ai"]["properties"] == ai
+    # policy_rule is for filtering a dashboard; reason is a sentence for a human to read and search.
+    assert ai["policy_rule"] == {"type": "keyword"} and ai["reason"] == {"type": "text"}
 
 
 def test_probs_cover_every_shipped_question():

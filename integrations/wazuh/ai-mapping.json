@@ -41,6 +41,12 @@
         },
         "verdict_label": {
           "type": "keyword"
+        },
+        "policy_rule": {
+          "type": "keyword"
+        },
+        "reason": {
+          "type": "text"
         }
       }
     }

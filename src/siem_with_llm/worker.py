@@ -105,13 +105,19 @@ class Worker:
         except Exception:  # noqa: BLE001 - an unmappable event simply has no known time
             return None
 
-    def _unjudged(self, q: QueuedEvent, now: datetime, in_flight: set[int], reason: str) -> None:
+    def _unjudged(self, q: QueuedEvent, now: datetime, in_flight: set[int], case: str, why: str) -> None:
+        """`case` names it for metrics and policy_rule; `why` says it to a human in the record's reason."""
         rec = JudgmentRecord(q.source, q.event_id, q.rule_id, "unjudged", 0.0, "none", 0,
                              self.modes.mode_for(q.source, q.rule_id), {}, self.judge.backend.model_name,
-                             0.0, now, self._alert_time(q), self.judge.version)
+                             0.0, now, self._alert_time(q), self.judge.version, policy_rule=case,
+                             reason=f"{why} -> unjudged")
         self._save(rec, q, in_flight)
-        self.counters.add_unjudged(reason)
+        self.counters.add_unjudged(case)
         self._emit(rec)
+
+    @property
+    def _stale_why(self) -> str:
+        return f"queued longer than max_age_s {self.max_age_s} s"
 
     def _src_count(self, q: QueuedEvent, alert: Alert) -> int:
         """Alerts from the same IP in the queue, judged or not. At least 1 (the alert itself): an event
@@ -193,7 +199,7 @@ class Worker:
         in_flight = {q.row_id for q in stale + batch}
         try:
             for q in stale:
-                self._unjudged(q, now, in_flight, "stale")
+                self._unjudged(q, now, in_flight, "stale", self._stale_why)
             self._judge_batch(batch, now, in_flight)
         except BaseException:
             self.store.release(sorted(in_flight))  # unsaved events go back to the queue
@@ -232,16 +238,17 @@ class Worker:
         for q in batch:
             mapping = self.mappings.get(q.source)
             if (now - q.received_at).total_seconds() > self.max_age_s:
-                self._unjudged(q, now, in_flight, "stale")
+                self._unjudged(q, now, in_flight, "stale", self._stale_why)
                 continue
             if mapping is None:
-                self._unjudged(q, now, in_flight, "no_mapping")
+                self._unjudged(q, now, in_flight, "no_mapping", "no mapping for this source")
                 continue
             try:
                 alert = normalize(q.raw, mapping)
             except Exception as e:  # noqa: BLE001 - unmappable events are recorded as unjudged
                 log.warning("mapping failed: source=%s event_id=%s (%s)", q.source, q.event_id, type(e).__name__)
-                self._unjudged(q, now, in_flight, "mapping_failed")
+                # The type only: the message may quote alert values, and the reason reaches the indexer.
+                self._unjudged(q, now, in_flight, "mapping_failed", f"mapping failed ({type(e).__name__})")
                 continue
             # Read the mode once so the policy and the saved record always agree on it.
             todo.append((q, alert, self.modes.mode_for(q.source, alert.rule_id)))
@@ -272,7 +279,7 @@ class Worker:
                 confidence=d.confidence, ai_action=d.ai_action, risk_score=d.risk_score, mode=mode,
                 probs={k: p.p_yes for k, p in j.probes.items()}, model=j.model,
                 latency_ms=j.latency_ms, judged_at=judged_at, alert_time=alert.timestamp,
-                judge_version=version)
+                judge_version=version, policy_rule=d.policy_rule or None, reason=d.reason or None)
             self._save(rec, q, in_flight)
             self.counters.add_judged(d.verdict, j.latency_ms)
             self.counters.observe_wait((judged_at - q.received_at).total_seconds())

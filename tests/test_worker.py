@@ -101,6 +101,36 @@ def test_unjudged_reasons_and_wait_are_counted(tmp_path):
     assert wait["count"] == 1 and wait["sum"] == 40.0
 
 
+def test_judgment_records_say_why(tmp_path):
+    sink = ListSink()
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    put(store, "e1")
+    w.process_once()
+    out = sink.records[0]
+    assert out["policy_rule"] == "attack_failed"
+    assert out["reason"] == ("attack 0.99 >= 0.50, success 0.00 < 0.50, benign 0.00 < 0.70, failed 0.99 >= 0.50 "
+                             "-> tp_failed")
+    saved = store.get_judgment("generic", "e1")
+    assert (saved.policy_rule, saved.reason) == (out["policy_rule"], out["reason"])
+
+
+def test_unjudged_records_say_why(tmp_path):
+    sink = ListSink()
+    store, _, _, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [sink])
+    put(store, "old", received=NOW - timedelta(seconds=601))
+    put(store, "nomap", source="other")
+    store.enqueue("generic", "broken", "31103", {"id": "broken"}, NOW)  # no rule_id: normalize fails
+    w.process_once()
+    why = {r["event_id"]: (r["policy_rule"], r["reason"]) for r in sink.records}
+    assert why["old"] == ("stale", "queued longer than max_age_s 600 s -> unjudged")
+    assert why["nomap"] == ("no_mapping", "no mapping for this source -> unjudged")
+    rule, reason = why["broken"]
+    assert rule == "mapping_failed" and reason.startswith("mapping failed (") and reason.endswith(") -> unjudged")
+    assert "broken" not in reason  # the exception type only, never its message with alert values
+    saved = store.get_judgment("other", "nomap")
+    assert (saved.policy_rule, saved.reason) == why["nomap"]
+
+
 def test_unmappable_event_is_counted_as_mapping_failed(tmp_path):
     store, _, c, w = make(tmp_path, by_question(0.99, 0.0, 0.0), [ListSink()])
     store.enqueue("generic", "broken", "31103", {"id": "broken"}, NOW)  # no rule_id: normalize fails

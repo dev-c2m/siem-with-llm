@@ -18,6 +18,7 @@ DEFAULT_VERDICT_LABELS = {
 }
 ACTIONS = ("none", "prioritize", "auto_close", "review_sample")
 MODES = ("observe", "prioritize", "auto_close")
+NO_YES_NO_ERROR = "no yes/no token in top_logprobs"  # ProbeResult.error when the model answered something else
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,8 @@ class Decision:
     confidence: float
     ai_action: str
     risk_score: int  # 0-100, for sorting
+    policy_rule: str = ""  # short name of the policy branch that decided, for filtering
+    reason: str = ""  # that branch and the values behind it, for a human
 
 
 @dataclass(frozen=True)

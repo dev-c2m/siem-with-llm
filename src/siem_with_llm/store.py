@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS judgments (
     judged_at TEXT NOT NULL,
     alert_time TEXT,
     judge_version TEXT,
+    policy_rule TEXT,
+    reason TEXT,
     PRIMARY KEY (source, event_id)
 );
 CREATE INDEX IF NOT EXISTS judgments_rule ON judgments (source, rule_id);
@@ -91,7 +93,7 @@ CREATE INDEX IF NOT EXISTS events_src ON events (src_ip, alert_ts);
 CREATE INDEX IF NOT EXISTS events_src_done ON events (received_at) WHERE status = 'done' AND src_ip IS NOT NULL;
 """
 
-SCHEMA_VERSION = 4  # PRAGMA user_version; 0 is a database from before versions existed
+SCHEMA_VERSION = 5  # PRAGMA user_version; 0 is a database from before versions existed
 PRUNE_CHUNK = 10000  # rows per transaction, so ingest is never blocked for long
 _LEVEL_MIN, _LEVEL_MAX = -(2**31), 2**31 - 1  # a rule level outside this is kept as unknown
 _UNKNOWN_LEVEL = _LEVEL_MIN - 1  # sorts below every known level
@@ -156,6 +158,8 @@ class JudgmentRecord:
     judged_at: datetime
     alert_time: datetime | None = None  # the alert's own time, e.g. to find its daily index
     judge_version: str | None = None  # model, question pack and settings that made it (Judge.version)
+    policy_rule: str | None = None  # Decision.policy_rule; None for judgments saved before schema 5
+    reason: str | None = None  # Decision.reason
 
 
 def _judgment(r: sqlite3.Row) -> JudgmentRecord:
@@ -163,7 +167,7 @@ def _judgment(r: sqlite3.Row) -> JudgmentRecord:
                           r["ai_action"], r["risk_score"], r["mode"], json.loads(r["probs"]), r["model"],
                           r["latency_ms"], datetime.fromisoformat(r["judged_at"]),
                           datetime.fromisoformat(r["alert_time"]) if r["alert_time"] else None,
-                          r["judge_version"])
+                          r["judge_version"], r["policy_rule"], r["reason"])
 
 
 class Store:
@@ -190,8 +194,10 @@ class Store:
             cols = {r["name"] for r in self._db.execute("PRAGMA table_info(judgments)")}
             if "alert_time" not in cols:  # databases from v0.0.x
                 self._db.execute("ALTER TABLE judgments ADD COLUMN alert_time TEXT")
-            if "judge_version" not in cols:  # schema 1
-                self._db.execute("ALTER TABLE judgments ADD COLUMN judge_version TEXT")
+            for col in ("judge_version",  # schema 1
+                        "policy_rule", "reason"):  # schema 5
+                if col not in cols:
+                    self._db.execute(f"ALTER TABLE judgments ADD COLUMN {col} TEXT")
             event_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(events)")}
             for col, kind in (("src_ip", "TEXT"), ("alert_ts", "TEXT"),  # schema 2
                               ("level", "INTEGER")):  # schema 3
@@ -329,11 +335,12 @@ class Store:
         def run(db):
             db.execute(
                 "INSERT OR REPLACE INTO judgments (source, event_id, rule_id, verdict, confidence, ai_action, "
-                "risk_score, mode, probs, model, latency_ms, judged_at, alert_time, judge_version) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "risk_score, mode, probs, model, latency_ms, judged_at, alert_time, judge_version, policy_rule, "
+                "reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (rec.source, rec.event_id, rec.rule_id, rec.verdict, rec.confidence, rec.ai_action, rec.risk_score,
                  rec.mode, json.dumps(rec.probs), rec.model, rec.latency_ms, rec.judged_at.isoformat(),
-                 rec.alert_time.isoformat() if rec.alert_time else None, rec.judge_version))
+                 rec.alert_time.isoformat() if rec.alert_time else None, rec.judge_version, rec.policy_rule,
+                 rec.reason))
             db.execute("UPDATE events SET status = 'done', raw = NULL WHERE source = ? AND event_id = ?",
                        (rec.source, rec.event_id))
         self._tx(run)

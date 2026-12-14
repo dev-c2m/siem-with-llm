@@ -25,6 +25,7 @@ def test_judge_cli_outputs_utf8_jsonl(tmp_path, llm_stub, capsysbinary):
     rec = json.loads(line)
     assert rec["event_id"] == "k1" and set(rec["probs"]) == {"attack", "success", "failed", "benign"}
     assert rec["verdict"] == "tp_success_suspect" and rec["ai_action"] == "none"
+    assert rec["policy_rule"] == "attack_success" and rec["reason"].endswith(" -> tp_success_suspect")
     assert "검색" in llm_stub.requests[0]["messages"][1]["content"]
 
 

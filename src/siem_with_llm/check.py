@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from .config import Config, ConfigError, check_bind_security, load_config
 from .enrich import load_block_exempt_cidrs
 from .mapping import MappingError, load_mapping
+from .models import NO_YES_NO_ERROR
 from .outputs import INDEXER_PASSWORD_ENV, indexer_sink, syslog_addresses
 from .questions import PackError, load_pack
 from .service import DEFAULT_CONCURRENCY, build_backend
@@ -166,7 +167,7 @@ def _llm(cfg: Config, env: Mapping[str, str]) -> Iterator[CheckResult]:
                                                     "such answers are not used")
         else:
             yield CheckResult(OK, "llm logprobs", share)
-    elif r.error.startswith("no yes/no token"):
+    elif r.error == NO_YES_NO_ERROR:
         yield CheckResult(FAIL, "llm logprobs", f"no Yes or No among {top}: the model does not answer with Yes "
                                                 "or No first (a thinking model needs thinking turned off)")
     else:
