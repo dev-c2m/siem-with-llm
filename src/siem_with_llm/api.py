@@ -8,6 +8,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import socket
 import socketserver
 from collections.abc import Callable, Mapping as MappingABC
 from datetime import datetime, timezone
@@ -238,7 +239,14 @@ class ServiceApp:
 
 
 class _HTTPServer(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR lets another local process bind the same port, and without
+    # SO_EXCLUSIVEADDRUSE a process binding 127.0.0.1 takes the requests of a server bound to 0.0.0.0.
+    # The two options cannot be combined. Elsewhere SO_REUSEADDR only lets a restart bind past TIME_WAIT.
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
+
     def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         # HTTPServer.server_bind looks up the listen address's name (socket.getfqdn): a reverse DNS query
         # for a LAN address, or a lookup of this machine's name for 0.0.0.0. Nothing uses that name.
         socketserver.TCPServer.server_bind(self)

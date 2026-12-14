@@ -127,6 +127,48 @@ def test_unauthorized_body_is_never_read(tmp_path):
         srv.server_close()
 
 
+def test_another_socket_cannot_take_the_port(tmp_path):
+    app, _, _ = make(tmp_path)
+    srv = make_http_server(app, "127.0.0.1", 0)
+    try:
+        with socket.socket() as intruder, pytest.raises(OSError):
+            intruder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            intruder.bind(srv.server_address[:2])
+    finally:
+        srv.server_close()
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_EXCLUSIVEADDRUSE"), reason="Windows only")
+def test_windows_port_is_exclusive(tmp_path):
+    # Without it a process binding 127.0.0.1 on the port takes the requests of a server bound to 0.0.0.0.
+    app, _, _ = make(tmp_path)
+    srv = make_http_server(app, "127.0.0.1", 0)
+    try:
+        assert srv.socket.getsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE) == 1
+        assert srv.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 0
+    finally:
+        srv.server_close()
+
+
+def test_restart_binds_the_same_port_after_closed_connections(tmp_path):
+    # The server closes these connections first, so they wait in TIME_WAIT on its side.
+    app, _, _ = make(tmp_path)
+    srv = make_http_server(app, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    addr = srv.server_address[:2]
+    try:
+        for _ in range(3):
+            with socket.create_connection(addr, timeout=3) as c:
+                c.sendall(b"POST /v1/events/generic HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n")
+                while c.recv(4096):
+                    pass
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    again = make_http_server(app, *addr)
+    again.server_close()
+
+
 def test_real_socket_and_500(tmp_path):
     app, s, _ = make(tmp_path)
     srv = make_http_server(app, "127.0.0.1", 0)
