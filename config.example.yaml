@@ -23,6 +23,9 @@ policy:
   t_failed: 0.5                    # with the "failed" question: below this an attack's outcome is unknown (uncertain)
   min_confidence: 0.7              # below this the verdict is uncertain (human review)
   min_coverage: 0.5
+  fp_min_confidence: 0.95          # fp needs 1 - P(attack) at least this (at least min_confidence) and a 4xx
+                                   # response (not 499) the device did not block. Lower values let text an attacker
+                                   # puts in a request talk an attack that drew a 4xx into fp
   auto_close_min_confidence: 0.95  # minimum confidence to auto-close in auto_close mode (fp only)
   review_sample_rate: 0.02         # share of auto-close candidates sent back to a human
   blocked_actions: [blocked, deny, drop, "403"]   # a blocked attack counts as failed; its "failed" question is not asked

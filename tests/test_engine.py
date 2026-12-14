@@ -44,7 +44,9 @@ def test_judge_returns_in_order_with_decisions():
 def test_mode_for_is_applied():
     j = Judge(PACK, FakeBackend(by_question(0.0, 0.0, 0.99)), Enricher([]),
               PolicyConfig(review_sample_rate=0.0))
-    out = j.judge(alerts(1), mode_for=lambda a: "auto_close")
+    # 404: an fp also needs a response that shows the server turned the request away.
+    refused = normalize({"id": "e0", "rule_id": "31103", "src_ip": "203.0.113.5", "status": 404}, MAP)
+    out = j.judge([refused], mode_for=lambda a: "auto_close")
     assert out[0].decision.ai_action == "auto_close"
 
 
@@ -167,6 +169,18 @@ def test_settings_that_do_not_change_verdicts_keep_the_digest():
         return Judge(PACK, FakeBackend(by_question(0.9, 0.0, 0.0)), Enricher([]), policy).config_digest
 
     assert digest(PolicyConfig(review_sample_rate=0.5, auto_close_min_confidence=0.99)) == digest(PolicyConfig())
+
+
+def test_policy_logic_version_and_fp_threshold_change_the_digest(monkeypatch):
+    from siem_with_llm import engine
+
+    def digest(cfg=PolicyConfig()):
+        return Judge(PACK, FakeBackend(by_question(0.9, 0.0, 0.0)), Enricher([]), cfg).config_digest
+
+    base = digest()
+    assert digest(PolicyConfig(fp_min_confidence=0.99)) != base
+    monkeypatch.setattr(engine, "POLICY_VERSION", engine.POLICY_VERSION + 1)
+    assert digest() != base
 
 
 def test_given_src_count_is_used_and_not_remembered():

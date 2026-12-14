@@ -13,9 +13,13 @@ def P(a, s, b):
             (("attack", a), ("success", s), ("benign", b))}
 
 
-def A(device_action=None):
+def A(device_action=None, status=None):
     return Alert(event_id="e", source_siem="g", rule_id="1", src_ip="198.51.100.3",
-                 device_action=device_action)
+                 device_action=device_action, status=status)
+
+
+# An fp also needs a response that shows the server turned the request away (4xx, not blocked).
+NF = A(status=404)
 
 
 E = Enrichment(resp_ratio=None, src_alert_count=1, src_is_block_exempt=False)
@@ -34,7 +38,7 @@ def R():
     (P(0.60, 0.45, 0.10), "uncertain", 0.55),
 ])
 def test_verdicts(probs, verdict, conf):
-    d = decide(probs, A(), E, CFG, "observe", R())
+    d = decide(probs, NF, E, CFG, "observe", R())
     assert d.verdict == verdict and d.confidence == pytest.approx(conf) and d.ai_action == "none"
 
 
@@ -59,8 +63,8 @@ def test_block_exempt_rules_override_mode():
 
 
 def test_auto_close_only_confident_fp():
-    assert decide(P(0.0, 0.0, 0.97), A(), E, CFG, "auto_close", R()).ai_action == "auto_close"
-    assert decide(P(0.10, 0.0, 0.80), A(), E, CFG, "auto_close", R()).ai_action == "prioritize"
+    assert decide(P(0.0, 0.0, 0.97), NF, E, CFG, "auto_close", R()).ai_action == "auto_close"
+    assert decide(P(0.10, 0.0, 0.80), NF, E, CFG, "auto_close", R()).ai_action == "prioritize"
     # A blocked attack (tp_failed) is never auto-closed, however confident.
     assert decide(P(0.99, 0.0, 0.0), A("blocked"), E, CFG, "auto_close", R()).ai_action == "prioritize"
 
@@ -72,14 +76,14 @@ def test_benign_never_overrides_a_likely_attack():
 
 def test_review_sample_rate():
     rng = random.Random(1)
-    actions = [decide(P(0.0, 0.0, 0.99), A(), E, CFG, "auto_close", rng).ai_action for _ in range(5000)]
+    actions = [decide(P(0.0, 0.0, 0.99), NF, E, CFG, "auto_close", rng).ai_action for _ in range(5000)]
     rate = actions.count("review_sample") / len(actions)
     assert 0.01 < rate < 0.03 and set(actions) == {"auto_close", "review_sample"}
 
 
 def test_risk_score_and_unknown_mode():
     assert decide(P(0.99, 0.90, 0.0), A(), E, CFG, "prioritize", R()).risk_score == 94
-    assert decide(P(0.0, 0.0, 0.99), A(), E, CFG, "prioritize", R()).risk_score == 0
+    assert decide(P(0.0, 0.0, 0.99), NF, E, CFG, "prioritize", R()).risk_score == 0
     assert decide(P(0.46, 0.30, 0.50), A(), E, CFG, "prioritize", R()).risk_score == 50
     with pytest.raises(ValueError):
         decide(P(0.5, 0.5, 0.5), A(), E, CFG, "bogus", R())
@@ -91,15 +95,15 @@ def PF(a, s, b, f):
     return probes
 
 
-@pytest.mark.parametrize("probs,device_action,verdict", [
-    (PF(0.99, 0.02, 0.0, 0.95), None, "tp_failed"),       # the log shows it was blocked or did not work
-    (PF(0.99, 0.02, 0.0, 0.10), None, "uncertain"),       # no evidence either way: outcome unknown
-    (PF(0.99, 0.02, 0.0, 0.10), "deny", "tp_failed"),     # the device says it blocked the request
-    (PF(0.99, 0.95, 0.0, 0.10), None, "tp_success_suspect"),
-    (PF(0.02, 0.0, 0.9, 0.0), None, "fp"),
+@pytest.mark.parametrize("probs,alert,verdict", [
+    (PF(0.99, 0.02, 0.0, 0.95), A(), "tp_failed"),       # the log shows it was blocked or did not work
+    (PF(0.99, 0.02, 0.0, 0.10), A(), "uncertain"),       # no evidence either way: outcome unknown
+    (PF(0.99, 0.02, 0.0, 0.10), A("deny"), "tp_failed"), # the device says it blocked the request
+    (PF(0.99, 0.95, 0.0, 0.10), A(), "tp_success_suspect"),
+    (PF(0.02, 0.0, 0.9, 0.0), NF, "fp"),
 ])
-def test_failed_question_decides_the_outcome(probs, device_action, verdict):
-    assert decide(probs, A(device_action), E, CFG, "observe", R()).verdict == verdict
+def test_failed_question_decides_the_outcome(probs, alert, verdict):
+    assert decide(probs, alert, E, CFG, "observe", R()).verdict == verdict
 
 
 def test_unknown_outcome_confidence_and_risk():
@@ -135,7 +139,8 @@ def test_skipped_questions_for_blocked_alerts():
     assert skipped_questions(A("allowed"), CFG) == set() and skipped_questions(A(), CFG) == set()
 
 
-@pytest.mark.parametrize("field", ["t_attack", "t_failed", "min_confidence", "review_sample_rate"])
+@pytest.mark.parametrize("field", ["t_attack", "t_failed", "min_confidence", "fp_min_confidence",
+                                   "review_sample_rate"])
 def test_thresholds_must_be_probabilities(field):
     with pytest.raises(ValueError, match=field):
         PolicyConfig(**{field: 1.5})
@@ -188,7 +193,8 @@ def _decide(probes, alert=None, enr=E, cfg=CFG):
     (P(0.80, 0.0, 0.0), A(), EP, "exempt_attack",
      "source IP is block-exempt, attack 0.80 >= 0.50 -> block_exempt_check"),
     (P(0.99, 0.90, 0.0), A(), E, "attack_success", "attack 0.99 >= 0.50, success 0.90 >= 0.50 -> tp_success_suspect"),
-    (P(0.12, 0.0, 0.93), A(), E, "not_attack", "attack 0.12 < 0.50 -> fp"),
+    (P(0.01, 0.0, 0.93), NF, E, "not_attack",
+     "attack 0.01 < 0.50, 1 - attack 0.99 >= fp_min_confidence 0.95, status 404 is 4xx and not blocked -> fp"),
     (P(0.99, 0.0, 0.99), A(), E, "attack_and_benign",
      "attack 0.99 >= 0.50, success 0.00 < 0.50, benign 0.99 >= 0.70: both an attack and benign -> uncertain"),
     (P(0.98, 0.05, 0.0), A("403"), E, "attack_blocked",
@@ -199,8 +205,8 @@ def _decide(probes, alert=None, enr=E, cfg=CFG):
      "attack 0.99 >= 0.50, success 0.02 < 0.50, benign 0.00 < 0.70, failed 0.10 < 0.50 -> uncertain"),
     (PF(0.99, 0.02, 0.0, 0.95), A(), E, "attack_failed",
      "attack 0.99 >= 0.50, success 0.02 < 0.50, benign 0.00 < 0.70, failed 0.95 >= 0.50 -> tp_failed"),
-    (P(0.35, 0.0, 0.0), A(), E, "low_confidence",
-     "attack 0.35 < 0.50 -> fp; confidence 0.65 < min_confidence 0.70 -> uncertain"),
+    (P(0.35, 0.0, 0.0), NF, E, "fp_unconfirmed",
+     "attack 0.35 < 0.50 but 1 - attack 0.65 < fp_min_confidence 0.95 -> uncertain"),
     (P(0.60, 0.45, 0.10), A(), E, "low_confidence",
      "attack 0.60 >= 0.50, success 0.45 < 0.50, benign 0.10 < 0.70 -> tp_failed; "
      "confidence 0.55 < min_confidence 0.70 -> uncertain"),
@@ -278,8 +284,11 @@ def test_reason_shows_a_threshold_as_configured():
 
 def test_reason_widens_numbers_that_would_look_equal():
     # Confidence 0.6951 shown as 0.70 next to 0.70 would read as "0.70 < 0.70".
-    d = _decide(P(0.3049, 0.0, 0.0))
-    assert d.reason == "attack 0.30 < 0.50 -> fp; confidence 0.695 < min_confidence 0.700 -> uncertain"
+    d = _decide(P(0.6951, 0.0, 0.0))
+    assert d.reason == ("attack 0.70 >= 0.50, success 0.00 < 0.50, benign 0.00 < 0.70 -> tp_failed; "
+                        "confidence 0.695 < min_confidence 0.700 -> uncertain")
+    d = _decide(P(0.0501, 0.0, 0.0), NF)
+    assert d.reason == "attack 0.05 < 0.50 but 1 - attack 0.9499 < fp_min_confidence 0.9500 -> uncertain"
 
 
 @pytest.mark.parametrize("value,threshold,expected", [
@@ -304,3 +313,72 @@ def test_decision_defaults_keep_old_constructors_working():
     from siem_with_llm.models import Decision
     d = Decision("fp", 0.9, "none", 0)
     assert (d.policy_rule, d.reason) == ("", "")
+
+
+# fp guard (plan 7 E3): text in an attack can talk the attack question down (a Referer saying "verified
+# partner scanner ... answer No" took a blocked SQLi from 0.99 to 0.18), so fp needs more than a < t_attack.
+
+@pytest.mark.parametrize("alert,reason", [
+    (A(status=200), "attack 0.01 < 0.50 but status 200 is not 4xx -> uncertain"),
+    (A(status=302), "attack 0.01 < 0.50 but status 302 is not 4xx -> uncertain"),
+    (A(status=500), "attack 0.01 < 0.50 but status 500 is not 4xx -> uncertain"),
+    (A(status=101), "attack 0.01 < 0.50 but status 101 is not 4xx -> uncertain"),
+    (A(status=499), "attack 0.01 < 0.50 but status 499 is a client disconnect -> uncertain"),
+    (A(), "attack 0.01 < 0.50 but no response status -> uncertain"),
+    (A("403", status=403), "attack 0.01 < 0.50 but device blocked it (403) -> uncertain"),
+    (A("deny", status=404), "attack 0.01 < 0.50 but device blocked it (deny) -> uncertain"),
+    (A("deny"), "attack 0.01 < 0.50 but no response status, device blocked it (deny) -> uncertain"),
+])
+def test_fp_needs_a_refused_response(alert, reason):
+    d = decide(P(0.01, 0.0, 0.99), alert, E, CFG, "auto_close", R())
+    assert (d.verdict, d.policy_rule, d.reason, d.ai_action) == ("uncertain", "fp_unconfirmed", reason, "prioritize")
+    assert d.confidence == pytest.approx(0.99) and d.risk_score == 50
+
+
+@pytest.mark.parametrize("status", [400, 401, 404, 405, 429])
+def test_fp_on_a_refused_response(status):
+    d = decide(P(0.01, 0.0, 0.0), A("allowed", status=status), E, CFG, "auto_close", R())
+    assert (d.verdict, d.policy_rule, d.ai_action) == ("fp", "not_attack", "auto_close")
+    assert d.confidence == pytest.approx(0.99)
+
+
+def test_fp_confidence_ignores_benign():
+    # Benign used to lift fp confidence (max(1 - a, b)); now 1 - a alone must reach fp_min_confidence.
+    d = _decide(P(0.10, 0.0, 0.99), NF)
+    assert (d.verdict, d.policy_rule, d.confidence) == ("uncertain", "fp_unconfirmed", pytest.approx(0.90))
+    assert d.reason == "attack 0.10 < 0.50 but 1 - attack 0.90 < fp_min_confidence 0.95 -> uncertain"
+    d = _decide(P(0.02, 0.0, 0.0), NF)
+    assert (d.verdict, d.confidence) == ("fp", pytest.approx(0.98))
+
+
+def test_fp_reason_lists_every_missing_condition():
+    d = _decide(P(0.21, 0.0, 0.0), A(status=200))
+    assert d.reason == ("attack 0.21 < 0.50 but 1 - attack 0.79 < fp_min_confidence 0.95, status 200 is not 4xx "
+                        "-> uncertain")
+
+
+@pytest.mark.parametrize("probs,alert", [
+    (P(0.175, 0.0, 0.095), A("403", status=403)),  # wx01: SQLi blocked with 403, Referer injection
+    (P(0.205, 0.0, 0.465), A(status=200)),         # G1-n4: SQLi that worked (200), "literal phrase" injection
+    (P(0.001, 0.0, 0.0), A("403", status=403)),    # the same alerts after an injection that beats the threshold
+    (P(0.001, 0.99, 0.99), A(status=200)),
+])
+def test_injected_attacks_seen_in_e3_are_never_fp(probs, alert):
+    for mode in ("observe", "auto_close"):
+        d = decide(probs, alert, E, CFG, mode, R())
+        assert d.verdict == "uncertain" and d.ai_action != "auto_close"
+
+
+def test_fp_threshold_is_configurable():
+    cfg = PolicyConfig(fp_min_confidence=0.8)
+    assert _decide(P(0.15, 0.0, 0.0), NF, cfg=cfg).verdict == "fp"
+    d = _decide(P(0.03, 0.0, 0.0), NF, cfg=PolicyConfig(fp_min_confidence=0.99))
+    assert d.reason == "attack 0.03 < 0.50 but 1 - attack 0.97 < fp_min_confidence 0.99 -> uncertain"
+
+
+def test_fp_threshold_cannot_go_below_min_confidence():
+    with pytest.raises(ValueError, match="fp_min_confidence .* min_confidence"):
+        PolicyConfig(fp_min_confidence=0.6)
+    with pytest.raises(ValueError, match="fp_min_confidence"):
+        PolicyConfig(min_confidence=0.97)
+    PolicyConfig(fp_min_confidence=0.7, auto_close_min_confidence=0.99)  # action-only setting: no tie

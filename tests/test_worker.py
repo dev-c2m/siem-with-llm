@@ -61,8 +61,14 @@ def make(tmp_path, answer, sinks, policy=PolicyConfig()):
     return store, modes, c, w
 
 
-def put(store, eid, received=NOW, source="generic", rule="31103"):
-    store.enqueue(source, eid, rule, {"id": eid, "rule_id": rule, "src_ip": "203.0.113.5"}, received)
+def put(store, eid, received=NOW, source="generic", rule="31103", status=None):
+    event = {"id": eid, "rule_id": rule, "src_ip": "203.0.113.5"}
+    if status is not None:
+        event["status"] = status
+    store.enqueue(source, eid, rule, event, received)
+
+
+REFUSED = 404  # an fp also needs a response that shows the server turned the request away
 
 
 def test_process_judges_and_outputs(tmp_path):
@@ -196,7 +202,7 @@ def test_mode_from_rule_modes(tmp_path):
     sink = ListSink()
     store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))
     modes.set_mode("generic", "31103", "auto_close", "analyst1", NOW, force=True, reason="test")
-    put(store, "e1")
+    put(store, "e1", status=REFUSED)
     w.process_once()
     assert (sink.records[0]["ai_action"], sink.records[0]["mode"]) == ("auto_close", "auto_close")
 
@@ -224,7 +230,7 @@ def test_feedback_before_judgment_demotes(tmp_path):
     store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))
     modes.set_mode("generic", "31103", "auto_close", "analyst1", NOW, force=True, reason="test")
     store.upsert_feedback("generic", "e1", "tp_success", "analyst1", NOW)
-    put(store, "e1")
+    put(store, "e1", status=REFUSED)
     w.process_once()
     assert sink.records[0]["verdict"] == "fp" and modes.mode_for("generic", "31103") == "observe"
     assert store.list_audit(1)[0]["action"] == "auto_demote"
@@ -269,7 +275,7 @@ def test_record_mode_is_the_mode_policy_used(tmp_path):
     store, modes, _, w = make(tmp_path, by_question(0.0, 0.0, 0.99), [sink], PolicyConfig(review_sample_rate=0.0))
     first = iter(["auto_close"])
     modes.mode_for = lambda source, rule_id: next(first, "observe")  # demoted while the batch was being judged
-    put(store, "e1")
+    put(store, "e1", status=REFUSED)
     w.process_once()
     assert (sink.records[0]["mode"], sink.records[0]["ai_action"]) == ("auto_close", "auto_close")
 
@@ -487,8 +493,8 @@ def test_db_from_before_judge_versions_demotes_auto_close(tmp_path):
 
 
 def test_bare_feedback_sent_before_the_judgment_is_linked(tmp_path):
-    scoped = Mapping(name="w", source_siem="wazuh", event_id="id", fields={"rule_id": "rule_id"}, untrusted=(),
-                     event_id_scope=("manager",))
+    scoped = Mapping(name="w", source_siem="wazuh", event_id="id", fields={"rule_id": "rule_id", "status": "status"},
+                     untrusted=(), event_id_scope=("manager",))
     store = Store(tmp_path / "s.db")
     modes = RuleModes(store, PromotionConfig())
     judge = Judge(load_pack(ROOT / "question_packs" / "web.yaml"), FakeBackend(by_question(0.0, 0.0, 0.99)),
@@ -496,7 +502,8 @@ def test_bare_feedback_sent_before_the_judgment_is_linked(tmp_path):
     w = Worker(store, judge, {"w": scoped}, modes, [], Counters(), now=lambda: NOW)
     modes.set_mode("w", "31103", "auto_close", "analyst1", NOW, force=True, reason="pilot")
     store.upsert_feedback("w", "e1", "tp_failed", "analyst1", NOW)
-    store.enqueue("w", "e1@node-1", "31103", {"id": "e1", "rule_id": "31103", "manager": "node-1"}, NOW)
+    store.enqueue("w", "e1@node-1", "31103", {"id": "e1", "rule_id": "31103", "manager": "node-1", "status": REFUSED},
+                  NOW)
     w.process_once()
     assert store.feedback_label("w", "e1@node-1") == "tp_failed" and store.feedback_label("w", "e1") is None
     assert modes.mode_for("w", "31103") == "observe"  # the fp verdict was a missed true positive

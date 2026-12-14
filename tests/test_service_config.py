@@ -116,6 +116,11 @@ def test_policy_threshold_out_of_range(tmp_path):
         load_config(p, env={})
 
 
+def test_fp_threshold_below_min_confidence_is_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="fp_min_confidence"):
+        _load(tmp_path, "policy: {fp_min_confidence: 0.6}\n")
+
+
 MINIMAL = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml}\n"
 
 

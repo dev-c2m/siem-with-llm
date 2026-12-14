@@ -2,6 +2,11 @@
 
 Rule: only a high-confidence false positive (fp) is ever auto-closed. A blocked attack (tp_failed)
 may be a block on an IP that should never be blocked, so it is never auto-closed.
+
+An fp needs more than a low attack answer, because text the attacker controls can talk that answer down.
+The real guard is a near-zero attack answer (fp_min_confidence). The response status only narrows where an
+fp can appear: it is set by the server, so text in the request cannot change it, but an attacker can still
+draw a 4xx on purpose, so a 4xx is not proof that the request was not processed.
 """
 
 from __future__ import annotations
@@ -15,6 +20,9 @@ from typing import NamedTuple
 from .models import MODES, NO_YES_NO_ERROR, Alert, Decision, Enrichment, ProbeResult
 from .questions import REQUIRED_KEYS
 
+# Part of the judge version. Bump it whenever _verdict's logic changes (not just its reason text):
+# judgments of a new version start new promotion statistics, so auto_close rules go back to observe.
+POLICY_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -25,6 +33,7 @@ class PolicyConfig:
     t_failed: float = 0.5  # only used when the pack has the optional 'failed' question
     min_confidence: float = 0.7  # below this the verdict becomes uncertain (human review)
     min_coverage: float = 0.5  # below this P(Yes)+P(No) the answer is unusable
+    fp_min_confidence: float = 0.95  # an fp needs 1 - P(attack) at least this; lower lets injected text win
     auto_close_min_confidence: float = 0.95
     review_sample_rate: float = 0.02  # share of auto-close candidates sent back to a human
     # "403": Wazuh has no device action field, so a WAF block shows up only as that status.
@@ -35,6 +44,9 @@ class PolicyConfig:
             v = getattr(self, f.name)
             if isinstance(v, (int, float)) and not 0.0 <= v <= 1.0:
                 raise ValueError(f"{f.name} must be between 0 and 1, got {v}")
+        if self.fp_min_confidence < self.min_confidence:
+            raise ValueError(f"fp_min_confidence ({self.fp_min_confidence}) must be at least "
+                             f"min_confidence ({self.min_confidence})")
 
 
 class _Outcome(NamedTuple):
@@ -101,6 +113,23 @@ def _unusable(r: ProbeResult | None, cfg: PolicyConfig) -> str | None:
     return None
 
 
+def _fp_shortfalls(a: float, alert: Alert, blocked: str | None, device: str, cfg: PolicyConfig) -> list[str]:
+    """What keeps a likely non-attack from being an fp; empty if nothing does."""
+    missing = []
+    if 1 - a < cfg.fp_min_confidence:
+        missing.append(_compare("1 - attack", 1 - a, cfg.fp_min_confidence, "fp_min_confidence"))
+    status = alert.status
+    if status is None:
+        missing.append("no response status")
+    elif status == 499:  # nginx: the client hung up, so the server may still have run the request
+        missing.append("status 499 is a client disconnect")
+    elif not 400 <= status <= 499:  # 2xx/3xx: the request was served; 5xx: may be the attack working
+        missing.append(f"status {status} is not 4xx")
+    if blocked is not None:  # the device saw an attack; a human should see a block on a harmless request
+        missing.append(device)
+    return missing
+
+
 def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment, cfg: PolicyConfig) -> _Outcome:
     blocked = blocked_action(alert, cfg)
     results = [probes.get(k) for k in REQUIRED_KEYS]  # attack, success, benign
@@ -129,7 +158,13 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment, c
     if a >= cfg.t_attack and s >= cfg.t_success:  # rule 4
         verdict, conf, rule, why = "tp_success_suspect", min(a, s), "attack_success", f"{attack}, {success}"
     elif a < cfg.t_attack:  # rule 5
-        verdict, conf, rule, why = "fp", max(1 - a, b), "not_attack", attack
+        missing = _fp_shortfalls(a, alert, blocked, device, cfg)
+        if missing:
+            return _Outcome("uncertain", 1 - a, max(risk, 50), "fp_unconfirmed",
+                            f"{attack} but {', '.join(missing)} -> uncertain")
+        why = (f"{attack}, {_compare('1 - attack', 1 - a, cfg.fp_min_confidence, 'fp_min_confidence')}, "
+               f"status {alert.status} is 4xx and not blocked")
+        verdict, conf, rule = "fp", 1 - a, "not_attack"
     elif b >= cfg.t_benign:  # likely attack and likely benign: contradictory, send to a human
         return _Outcome("uncertain", 0.0, max(risk, 50), "attack_and_benign",
                         f"{attack}, {success}, {benign}: both an attack and benign -> uncertain")

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .backends.base import LLMBackend
 from .enrich import Enricher
 from .models import Alert, Enrichment, Judgment, ProbeResult
-from .policy import PolicyConfig, decide, skipped_questions
+from .policy import POLICY_VERSION, PolicyConfig, decide, skipped_questions
 from .prompt import RENDER_VERSION, build_messages, render_alert
 from .questions import Question, QuestionPack
 
@@ -58,12 +58,14 @@ class Judge:
 
     @functools.cached_property
     def config_digest(self) -> str:
-        """Short hash of everything besides the model that changes verdicts: pack, prompt layout, policy.
+        """Short hash of everything besides the model that changes verdicts: pack, prompt layout, policy
+        logic (POLICY_VERSION) and policy settings.
 
         The auto-close threshold and review sample rate are left out: they change actions, not verdicts.
         """
         policy = {k: v for k, v in dataclasses.asdict(self.policy).items() if k not in _ACTION_ONLY_SETTINGS}
-        blob = json.dumps({"pack": dataclasses.asdict(self.pack), "render": RENDER_VERSION, "policy": policy},
+        blob = json.dumps({"pack": dataclasses.asdict(self.pack), "render": RENDER_VERSION,
+                           "policy_version": POLICY_VERSION, "policy": policy},
                           sort_keys=True, default=str)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
 
