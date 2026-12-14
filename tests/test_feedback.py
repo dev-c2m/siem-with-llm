@@ -102,6 +102,42 @@ def test_import_discover_csv_by_feedback_key(tmp_path):
     assert s.feedback_label("generic", "1794.5@node-1") == "tp_failed"
 
 
+def test_import_discover_report_of_all_fields(tmp_path):
+    # Reporting -> Generate CSV with no field selected: document metadata, then every field under _source.
+    s, m = setup(tmp_path)
+    judged(s, "1794.5@node-1", "fp")
+    judged(s, "1795.0@node-2", "fp")
+    p = write_csv(tmp_path, "_index,_id,_version,_score,_source.manager.name,_source.rule.id,_source.id,"
+                            "_source.ai.feedback_key,label\n"
+                            "wazuh-alerts-4.x-2026.12.14,doc-1,1,,node-1,31101,1794.5,generic:1794.5@node-1,fp\n"
+                            "wazuh-alerts-4.x-2026.12.14,doc-2,1,,node-2,31101,1795.0,,tp_failed\n")
+    r = import_feedback_csv(p, s, m, T0, default_source="generic", sources=["generic"])
+    assert (r.n, r.matched) == (2, 2)
+    assert s.feedback_label("generic", "1794.5@node-1") == "fp"
+    assert s.feedback_label("generic", "1795.0@node-2") == "tp_failed"  # _source.id with _source.manager.name
+
+
+def test_import_discover_report_of_selected_fields(tmp_path):
+    # Reporting -> Generate CSV with fields selected: the dots in each field name come escaped.
+    s, m = setup(tmp_path)
+    judged(s, "1794.5@node-1", "fp")
+    judged(s, "1795.0@node-2", "fp")
+    p = write_csv(tmp_path, "ai\\.feedback_key,data\\.url,label\ngeneric:1794.5@node-1,/contact.php,fp\n")
+    assert import_feedback_csv(p, s, m, T0, sources=["generic"]).matched == 1
+    assert s.feedback_label("generic", "1794.5@node-1") == "fp"
+    p = write_csv(tmp_path, "id,manager\\.name,label\n1795.0,node-2,fp\n", "ids.csv")
+    assert import_feedback_csv(p, s, m, T0, default_source="generic").matched == 1
+
+
+def test_import_column_named_twice_fails(tmp_path):
+    s, m = setup(tmp_path)
+    p = write_csv(tmp_path, "ai.feedback_key,_source.ai.feedback_key,label\ngeneric:e1,generic:e2,fp\n")
+    with pytest.raises(ValueError, match="line 1: column ai.feedback_key appears more than once"):
+        import_feedback_csv(p, s, m, T0, sources=["generic"])
+    p = write_csv(tmp_path, "ai.feedback_key,label,,\ngeneric:e1,fp,,\n", "blank.csv")
+    assert import_feedback_csv(p, s, m, T0, sources=["generic"]).n == 1  # blank columns Excel leaves are fine
+
+
 def test_import_feedback_key_without_the_ai_prefix(tmp_path):
     s, m = setup(tmp_path)
     p = write_csv(tmp_path, "feedback_key,label\ngeneric:e1,fp\n")
