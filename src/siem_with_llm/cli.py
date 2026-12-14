@@ -7,6 +7,7 @@
   siem-with-llm feedback import --config config.yaml labels.csv      import analyst labels from CSV
   siem-with-llm mapping test --config config.yaml alert.json         mapped fields and prompts, no LLM call
   siem-with-llm check --config config.yaml                           check the config, LLM server and indexer
+  siem-with-llm backup --config config.yaml backup.db                copy the database, also while serving
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
+from .backup import backup_database
 from .check import FAIL, WARN, run_checks
 from .config import Config, ConfigError, load_config
 from .engine import Judge, PromptPlan, plan_prompts
@@ -31,7 +33,7 @@ from .evaluate import EvalReport, evaluate
 from .feedback import import_feedback_csv
 from .mapping import MAPPABLE_FIELDS, Mapping, MappingError, load_mapping, normalize
 from .models import LABELS, MODES, Alert, Judgment
-from .modes import RuleModes
+from .modes import AUDIT_ACTIONS, RuleModes
 from .policy import is_blocked
 from .prompt import build_messages
 from .questions import PackError, QuestionPack, load_pack
@@ -220,9 +222,17 @@ def cmd_modes_list(args: argparse.Namespace) -> int:
     store, modes = _rule_modes(cfg)
     try:
         rules = sorted(set(store.list_rules()) | set(cfg.pinned_observe))
+        stats = [modes.stats(source, rule_id) for source, rule_id in rules]
+        if args.eligible:
+            # A pinned rule can never be promoted, so it is no candidate even when its numbers are good.
+            stats = [st for st in stats if st.eligible_auto_close and st.mode != "auto_close"
+                     and (st.source, st.rule_id) not in cfg.pinned_observe]
+            if not stats:
+                print("no rule is ready for auto_close")
+                return 0
         print("source  rule_id  mode  labeled  agreement(3-class)  fp_precision(lower)  missed_tp  auto_close_ok")
-        for source, rule_id in rules:
-            st = modes.stats(source, rule_id)
+        for st in stats:
+            source, rule_id = st.source, st.rule_id
             pinned = " (pinned)" if (source, rule_id) in cfg.pinned_observe else ""
             ok = "yes" if st.eligible_auto_close else "no (" + ", ".join(st.reasons) + ")"
             print(f"{source}  {rule_id}  {st.mode}{pinned}  {st.n_labeled}  {_fmt(st.agreement_3class)}  "
@@ -248,7 +258,7 @@ def cmd_modes_history(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config))
     store = open_store(cfg.service)
     try:
-        for a in store.list_audit(args.limit):
+        for a in store.list_audit(args.limit, action=args.action):
             rule = f"{a['source']}:{a['rule_id']}" if a["source"] else "-"
             print(f"{a['at'].isoformat()}  {a['actor']}  {a['action']}  {rule}  "
                   f"{json.dumps(a['detail'], ensure_ascii=False)}")
@@ -355,6 +365,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def cmd_backup(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    print(backup_database(cfg.service.db_path, args.out, force=args.force).summary())
+    return 0
+
+
 def _default_actor() -> str:
     try:
         return getpass.getuser()
@@ -394,6 +410,8 @@ def _parser() -> argparse.ArgumentParser:
     msub = m.add_subparsers(dest="modes_command", required=True)
     ml = msub.add_parser("list", help="mode and feedback statistics for each rule")
     ml.add_argument("--config", required=True)
+    ml.add_argument("--eligible", action="store_true",
+                    help="only rules that meet the auto_close criteria but are not in auto_close yet")
     ml.set_defaults(func=cmd_modes_list)
     ms = msub.add_parser("set", help="change a rule's mode (recorded in the audit log)")
     ms.add_argument("--config", required=True)
@@ -408,6 +426,8 @@ def _parser() -> argparse.ArgumentParser:
     mh = msub.add_parser("history", help="mode change log, newest first")
     mh.add_argument("--config", required=True)
     mh.add_argument("--limit", type=int, default=20)
+    mh.add_argument("--action", choices=AUDIT_ACTIONS,
+                    help="only this kind of change, e.g. auto_demote for rules sent back to observe")
     mh.set_defaults(func=cmd_modes_history)
 
     f = sub.add_parser("feedback", help="analyst feedback (ground-truth labels)")
@@ -432,6 +452,12 @@ def _parser() -> argparse.ArgumentParser:
                                      "exit code 1 if anything fails")
     c.add_argument("--config", required=True)
     c.set_defaults(func=cmd_check)
+
+    b = sub.add_parser("backup", help="copy the database to a file; safe while the service runs")
+    b.add_argument("--config", required=True)
+    b.add_argument("--force", action="store_true", help="replace the file if it exists")
+    b.add_argument("out", help="file to write the copy to")
+    b.set_defaults(func=cmd_backup)
     return ap
 
 

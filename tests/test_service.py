@@ -205,6 +205,27 @@ def test_cli_still_reads_the_database_while_the_service_runs(tmp_path, llm_stub,
         svc.stop()
 
 
+def test_cli_backup_while_the_service_runs(tmp_path, llm_stub, capsys):
+    cfgp = write_cfg(tmp_path, llm_stub.url)
+    svc = Service(load_config(cfgp, env={}), env={"SIEM_WITH_LLM_INGEST_KEY": KEY})
+    svc.start()
+    try:
+        events = [{"id": f"e{i}", "rule_id": "31103", "src_ip": "203.0.113.5"} for i in range(3)]
+        assert post(svc.address, "/v1/events/generic", events).status == 202
+        for _ in range(100):
+            if svc.store.get_judgment("generic", "e2") is not None:
+                break
+            time.sleep(0.05)
+        assert svc.store.get_judgment("generic", "e2") is not None
+        assert main(["backup", "--config", str(cfgp), str(tmp_path / "b.db")]) == 0
+        assert "integrity ok" in capsys.readouterr().out
+    finally:
+        svc.stop()
+    copy = Store(tmp_path / "b.db")
+    assert copy.get_judgment("generic", "e2") is not None
+    copy.close()
+
+
 def test_sigterm_stops_serve_like_ctrl_c():
     import signal
     from siem_with_llm.cli import install_stop_signals

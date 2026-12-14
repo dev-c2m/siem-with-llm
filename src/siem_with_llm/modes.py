@@ -19,6 +19,7 @@ from .models import MODES
 from .store import Store
 
 _NOT_COMPARED = ESCALATED | {"unjudged"}
+AUDIT_ACTIONS = ("set_mode", "auto_demote")
 _Z95 = 1.96
 
 

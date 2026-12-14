@@ -406,9 +406,11 @@ class Store:
             "INSERT INTO audit_log (at, actor, action, source, rule_id, detail) VALUES (?, ?, ?, ?, ?, ?)",
             (at.isoformat(), actor, action, source, rule_id, json.dumps(detail, ensure_ascii=False))))
 
-    def list_audit(self, limit: int = 50) -> list[dict]:
+    def list_audit(self, limit: int = 50, action: str | None = None) -> list[dict]:
+        where, args = ("WHERE action = ? ", (action,)) if action is not None else ("", ())
         rows = self._query(
-            "SELECT at, actor, action, source, rule_id, detail FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
+            f"SELECT at, actor, action, source, rule_id, detail FROM audit_log {where}ORDER BY id DESC LIMIT ?",
+            (*args, limit))
         return [{"at": datetime.fromisoformat(r["at"]), "actor": r["actor"], "action": r["action"],
                  "source": r["source"], "rule_id": r["rule_id"], "detail": json.loads(r["detail"])} for r in rows]
 

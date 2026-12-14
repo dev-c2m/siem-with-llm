@@ -1,10 +1,13 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
+from siem_with_llm.cli import main
 from siem_with_llm.modes import ModeError, PromotionConfig, RuleModes
 from siem_with_llm.store import JudgmentRecord, Store
 
+ROOT = Path(__file__).parents[1]
 T0 = datetime(2026, 11, 18, tzinfo=timezone.utc)
 # 10 of 10 correct fp judgments has a Wilson lower bound of 0.72, so 0.7 lets ten samples pass.
 SMALL = PromotionConfig(min_samples=10, min_fp_precision=0.7, max_missed_tp=0, min_fp_judgments=5)
@@ -114,3 +117,80 @@ def test_stats_count_only_the_newest_judge_version(tmp_path):
     labeled(s, 1, "fp", "fp", version="v2")
     st = m.stats("generic", "1")
     assert st.n_labeled == 1 and not st.eligible_auto_close and "samples 1/10" in st.reasons
+
+
+def test_list_audit_filters_by_action(tmp_path):
+    s = Store(tmp_path / "s.db")
+    s.add_audit(T0, "system", "auto_demote", "generic", "1", {"label": "tp_failed"})
+    for i in range(3):
+        s.add_audit(T0 + timedelta(minutes=i + 1), "analyst1", "set_mode", "generic", "2", {"to": "prioritize"})
+    assert [a["action"] for a in s.list_audit(2)] == ["set_mode", "set_mode"]
+    demoted = s.list_audit(2, action="auto_demote")
+    assert [(a["action"], a["rule_id"]) for a in demoted] == [("auto_demote", "1")]
+
+
+def modes_cfg(tmp_path):
+    text = ("llm: {base_url: 'http://127.0.0.1:9'}\n"
+            f"question_pack: '{(ROOT / 'question_packs' / 'web.yaml').as_posix()}'\n"
+            f"sources: {{generic: '{(ROOT / 'mappings' / 'generic.yaml').as_posix()}'}}\n"
+            "service: {host: '127.0.0.1', port: 0, db_path: s.db}\n"
+            "outputs: [{type: jsonl, path: out/j.jsonl}]\n"
+            # two correct fp judgments have a Wilson lower bound of 0.34
+            "promotion: {min_samples: 2, min_fp_judgments: 2, min_fp_precision: 0.3}\n"
+            "pinned_observe: ['generic:9']\n")
+    p = tmp_path / "cfg.yaml"
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def rule_lines(out):
+    return {line.split("  ")[1]: line for line in out.splitlines() if line.startswith("generic  ")}
+
+
+def test_modes_list_eligible_shows_only_candidates(tmp_path, capsys):
+    cfg = modes_cfg(tmp_path)
+    s = Store(tmp_path / "s.db")
+    labeled(s, 2, "fp", "fp", rule="1")  # meets the criteria, in observe: a candidate
+    labeled(s, 2, "fp", "fp", rule="2")  # meets the criteria but already auto_close
+    s.set_mode_row("generic", "2", "auto_close", T0)
+    labeled(s, 1, "fp", "fp", rule="3")  # too few samples
+    labeled(s, 2, "fp", "fp", rule="9")  # meets the criteria but pinned to observe
+    s.close()
+    assert main(["modes", "list", "--config", str(cfg)]) == 0
+    assert set(rule_lines(capsys.readouterr().out)) == {"1", "2", "3", "9"}
+    assert main(["modes", "list", "--config", str(cfg), "--eligible"]) == 0
+    out = capsys.readouterr().out
+    lines = rule_lines(out)
+    assert out.startswith("source  rule_id  mode")
+    assert set(lines) == {"1"} and "  observe  " in lines["1"] and lines["1"].endswith("yes")
+
+
+def test_modes_list_eligible_none(tmp_path, capsys):
+    cfg = modes_cfg(tmp_path)
+    s = Store(tmp_path / "s.db")
+    labeled(s, 1, "fp", "fp", rule="3")
+    s.close()
+    assert main(["modes", "list", "--config", str(cfg), "--eligible"]) == 0
+    assert capsys.readouterr().out.strip() == "no rule is ready for auto_close"
+
+
+def test_modes_history_filters_by_action_before_the_limit(tmp_path, capsys):
+    cfg = modes_cfg(tmp_path)
+    s = Store(tmp_path / "s.db")
+    s.add_audit(T0, "system", "auto_demote", "generic", "1",
+                {"event_id": "e7", "verdict": "fp", "label": "tp_failed", "from": "auto_close"})
+    for i in range(3):
+        s.add_audit(T0 + timedelta(minutes=i + 1), "analyst1", "set_mode", "generic", "2", {"to": "prioritize"})
+    s.close()
+    assert main(["modes", "history", "--config", str(cfg), "--limit", "2"]) == 0
+    assert "auto_demote" not in capsys.readouterr().out
+    assert main(["modes", "history", "--config", str(cfg), "--limit", "2", "--action", "auto_demote"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1
+    assert "system  auto_demote  generic:1" in lines[0] and '"label": "tp_failed"' in lines[0]
+
+
+def test_modes_history_rejects_unknown_action(tmp_path, capsys):
+    with pytest.raises(SystemExit) as e:
+        main(["modes", "history", "--config", str(modes_cfg(tmp_path)), "--action", "auto_demoted"])
+    assert e.value.code == 2 and "invalid choice" in capsys.readouterr().err
