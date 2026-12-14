@@ -127,6 +127,44 @@ def test_policy_threshold_out_of_range(tmp_path):
         load_config(p, env={})
 
 
+@pytest.mark.parametrize("value", ["'0.9'", "true", "null", "[0.9]"])
+def test_policy_threshold_that_is_not_a_number_is_rejected(tmp_path, value):
+    with pytest.raises(ConfigError, match="invalid 'policy': fp_min_confidence must be a number between 0 and 1"):
+        _load(tmp_path, f"policy: {{fp_min_confidence: {value}}}\n")
+
+
+@pytest.mark.parametrize("extra, match", [
+    ("service: {port: '8787'}\n", "service.port must be a whole number from 0 to 65535, got '8787'"),
+    ("service: {port: true}\n", "service.port"),
+    ("service: {port: 70000}\n", "service.port"),
+    ("service: {max_queue: 0}\n", "service.max_queue must be a whole number of at least 1"),
+    ("service: {max_age_s: 1.5}\n", "service.max_age_s"),
+    ("service: {retention_days: -1}\n", "service.retention_days"),
+    ("service: {host: 8080}\n", "service.host"),
+    ("enrich: {src_window_s: abc}\n", "enrich.src_window_s"),
+    ("llm: {base_url: 'http://127.0.0.1:8080', timeout_s: '30'}\n", "llm.timeout_s"),
+    ("llm: {base_url: 'http://127.0.0.1:8080', timeout_s: 0}\n", "llm.timeout_s"),
+    ("llm: {base_url: 'http://127.0.0.1:8080', timeout_s: .inf}\n", "llm.timeout_s"),
+    ("llm: {base_url: 'http://127.0.0.1:8080', top_logprobs: 1}\n", "llm.top_logprobs"),
+])
+def test_setting_of_the_wrong_type_is_rejected(tmp_path, extra, match):
+    with pytest.raises(ConfigError, match=match):
+        _load(tmp_path, extra)
+
+
+def test_whole_number_settings_load(tmp_path):
+    cfg = _load(tmp_path, "service: {port: 0, retention_days: 0}\nenrich: {src_window_s: 0}\n")
+    assert (cfg.service.port, cfg.service.retention_days, cfg.src_window_s) == (0, 0, 0)
+
+
+def test_policy_blocked_actions(tmp_path):
+    assert _load(tmp_path, "policy: {blocked_actions: [deny, 403]}\n").policy.blocked_actions == ("deny", "403")
+    assert _load(tmp_path, "policy: {blocked_actions: }\n").policy.blocked_actions == ()
+    for bad in ("'403'", "403", "{deny: 1}"):
+        with pytest.raises(ConfigError, match="blocked_actions must be a list of strings"):
+            _load(tmp_path, f"policy: {{blocked_actions: {bad}}}\n")
+
+
 def test_fp_threshold_below_min_confidence_is_rejected(tmp_path):
     with pytest.raises(ConfigError, match="fp_min_confidence"):
         _load(tmp_path, "policy: {fp_min_confidence: 0.6}\n")

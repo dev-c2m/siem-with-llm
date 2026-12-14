@@ -42,8 +42,15 @@ class PolicyConfig:
     def __post_init__(self) -> None:
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, (int, float)) and not 0.0 <= v <= 1.0:
-                raise ValueError(f"{f.name} must be between 0 and 1, got {v}")
+            if f.name == "blocked_actions":
+                # A bare string would be read as its characters: "403" would match "4", "0" and "3".
+                if not isinstance(v, (tuple, list)) or not all(isinstance(x, str) for x in v):
+                    raise ValueError(f"blocked_actions must be a list of strings, e.g. [blocked, deny, \"403\"], "
+                                     f"got {v!r}")
+                continue
+            # bool is an int in Python: true would pass as 1.
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.0 <= v <= 1.0:
+                raise ValueError(f"{f.name} must be a number between 0 and 1, got {v!r}")
         if self.fp_min_confidence < self.min_confidence:
             raise ValueError(f"fp_min_confidence ({self.fp_min_confidence}) must be at least "
                              f"min_confidence ({self.min_confidence})")

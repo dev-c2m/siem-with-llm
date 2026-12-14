@@ -146,6 +146,13 @@ def test_thresholds_must_be_probabilities(field):
         PolicyConfig(**{field: 1.5})
 
 
+@pytest.mark.parametrize("value", ["0.9", True, None, float("nan")])
+def test_thresholds_must_be_numbers(value):
+    with pytest.raises(ValueError, match="t_attack must be a number between 0 and 1"):
+        PolicyConfig(t_attack=value)
+    PolicyConfig(t_attack=1, t_success=0)  # whole numbers are fine
+
+
 NAN, INF = float("nan"), float("inf")
 
 
