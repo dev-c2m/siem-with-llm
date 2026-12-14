@@ -8,6 +8,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import socketserver
 from collections.abc import Callable, Mapping as MappingABC
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -236,6 +237,14 @@ class ServiceApp:
         return _json(200, {"recorded": len(checked), "missed_tp": missed, "demoted": demoted})
 
 
+class _HTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind looks up the listen address's name (socket.getfqdn): a reverse DNS query
+        # for a LAN address, or a lookup of this machine's name for 0.0.0.0. Nothing uses that name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def make_http_server(app: ServiceApp, host: str, port: int) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -277,6 +286,6 @@ def make_http_server(app: ServiceApp, host: str, port: int) -> ThreadingHTTPServ
         def log_message(self, format, *args):  # noqa: A002 - no request log
             pass
 
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = _HTTPServer((host, port), Handler)
     srv.daemon_threads = True
     return srv
