@@ -6,6 +6,7 @@ may be a block on an IP that should never be blocked, so it is never auto-closed
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -45,6 +46,18 @@ def skipped_questions(alert: Alert, cfg: PolicyConfig) -> set[str]:
     return {"failed"} if is_blocked(alert, cfg) else set()
 
 
+def _p_yes(r: ProbeResult | None) -> float | None:
+    # Only the HTTP backend checks its numbers; NaN from another backend would crash round() or
+    # silently fail every threshold comparison.
+    return r.p_yes if r is not None and r.p_yes is not None and math.isfinite(r.p_yes) else None
+
+
+def _unusable(r: ProbeResult | None, cfg: PolicyConfig) -> bool:
+    if r is None or _p_yes(r) is None or r.error:
+        return True
+    return not (math.isfinite(r.coverage) and r.coverage >= cfg.min_coverage)
+
+
 def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
              cfg: PolicyConfig) -> tuple[str, float, int]:
     """(verdict, confidence, risk)."""
@@ -55,12 +68,11 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
         return round(100 * a * (0.5 + 0.5 * s))
 
     if enr.src_is_block_exempt and blocked:  # rule 1
-        a = results[0].p_yes if results[0] and results[0].p_yes is not None else 0.0
-        s = results[1].p_yes if results[1] and results[1].p_yes is not None else 0.0
+        a, s = (_p_yes(r) or 0.0 for r in results[:2])
         return "block_exempt_check", 1.0, max(base_risk(a, s), 50)
 
     for r in results:  # rule 2
-        if r is None or r.p_yes is None or r.error or r.coverage < cfg.min_coverage:
+        if _unusable(r, cfg):
             return "uncertain", 0.0, 50
     a, s, b = (r.p_yes for r in results)  # type: ignore[union-attr]
     risk = base_risk(a, s)
@@ -77,7 +89,7 @@ def _verdict(probes: Mapping[str, ProbeResult], alert: Alert, enr: Enrichment,
         failed = probes.get("failed")  # optional: does the alert show that the attack did not work?
         if blocked or failed is None:  # the device's block is the evidence; or the pack has no such question
             verdict, conf = "tp_failed", min(a, 1 - s)
-        elif failed.p_yes is None or failed.error or failed.coverage < cfg.min_coverage:
+        elif _unusable(failed, cfg):
             return "uncertain", 0.0, max(risk, 50)
         else:
             f = failed.p_yes

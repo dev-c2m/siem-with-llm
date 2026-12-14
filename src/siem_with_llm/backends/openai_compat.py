@@ -100,11 +100,19 @@ class OpenAICompatBackend:
             p_yes = p_no = 0.0
             for cand in top:
                 tok = _norm(str(cand["token"]))
+                if tok not in ("yes", "no"):
+                    continue
+                lp = float(cand["logprob"])
+                # json.loads accepts NaN and Infinity; -Infinity is a valid probability of 0.
+                if math.isnan(lp) or lp == math.inf:
+                    raise ValueError(f"non-finite logprob {lp} for {tok!r}")
                 if tok == "yes":
-                    p_yes += math.exp(float(cand["logprob"]))
-                elif tok == "no":
-                    p_no += math.exp(float(cand["logprob"]))
-        except (ValueError, KeyError, IndexError, TypeError) as e:
+                    p_yes += math.exp(lp)
+                else:
+                    p_no += math.exp(lp)
+            if not math.isfinite(p_yes + p_no):
+                raise ValueError("yes/no probabilities overflow")
+        except (ValueError, KeyError, IndexError, TypeError, OverflowError) as e:
             return fail(f"bad response: {type(e).__name__}: {e}")
 
         total = p_yes + p_no

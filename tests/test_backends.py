@@ -138,3 +138,30 @@ def test_fake_backend_connection_errors_are_retryable():
 
     assert FakeBackend(refused).probe(MSGS).retryable
     assert not FakeBackend(lambda m: (_ for _ in ()).throw(RuntimeError("bug"))).probe(MSGS).retryable
+
+
+@pytest.mark.parametrize("pairs", [
+    [("Yes", float("nan")), ("No", -1.0)],
+    [("Yes", -0.1), ("No", float("nan"))],
+    [("Yes", float("inf")), ("No", -1.0)],
+    [("Yes", float("-inf")), ("No", float("nan"))],
+    [("Yes", 1000.0), ("No", -1.0)],  # math.exp overflows
+    [("Yes", 709.5), ("yes", 709.5), ("No", -1.0)],  # each term is finite, the sum is not
+])
+def test_non_finite_logprobs_are_a_bad_response(llm_stub, pairs):
+    llm_stub.set_handler(lambda req: (200, tl(*pairs)))
+    r = OpenAICompatBackend(llm_stub.url).probe(MSGS)
+    assert r.p_yes is None and r.coverage == 0.0
+    assert r.error.startswith("bad response") and r.retryable is False
+
+
+def test_non_finite_logprob_of_another_token_is_ignored(llm_stub):
+    llm_stub.set_handler(lambda req: (200, tl(("Yes", -0.1), ("maybe", float("nan")), ("No", -2.0))))
+    r = OpenAICompatBackend(llm_stub.url).probe(MSGS)
+    assert r.error is None and 0.0 < r.p_yes < 1.0
+
+
+def test_minus_infinity_logprob_is_probability_zero(llm_stub):
+    llm_stub.set_handler(lambda req: (200, tl(("Yes", -0.1), ("No", float("-inf")))))
+    r = OpenAICompatBackend(llm_stub.url).probe(MSGS)
+    assert r.error is None and r.p_yes == 1.0

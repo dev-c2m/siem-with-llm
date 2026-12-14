@@ -141,6 +141,27 @@ def test_thresholds_must_be_probabilities(field):
         PolicyConfig(**{field: 1.5})
 
 
+NAN, INF = float("nan"), float("inf")
+
+
+@pytest.mark.parametrize("key,p_yes,coverage", [
+    ("attack", NAN, 1.0), ("success", NAN, 1.0), ("benign", NAN, 1.0), ("failed", NAN, 1.0),
+    ("attack", INF, 1.0), ("attack", 0.99, NAN), ("failed", 0.95, NAN),
+])
+def test_non_finite_answers_are_unusable(key, p_yes, coverage):
+    # Only the real backend checks its numbers; another backend must not crash the policy or skew it.
+    probes = PF(0.99, 0.02, 0.0, 0.95)
+    probes[key] = ProbeResult(p_yes=p_yes, coverage=coverage, latency_ms=1.0)
+    d = decide(probes, A(), E, CFG, "auto_close", R())
+    assert (d.verdict, d.ai_action) == ("uncertain", "prioritize") and d.risk_score >= 50
+
+
+def test_non_finite_answers_on_a_block_exempt_source():
+    probes = P(NAN, NAN, 0.0)
+    d = decide(probes, A("deny"), EP, CFG, "observe", R())
+    assert (d.verdict, d.confidence, d.risk_score) == ("block_exempt_check", 1.0, 50)
+
+
 def test_http_403_counts_as_blocked_by_default():
     # Wazuh has no device action field; a WAF block shows up only as status 403.
     from siem_with_llm.policy import is_blocked
