@@ -86,6 +86,15 @@ def _section(data: dict, key: str) -> dict:
     return v
 
 
+def _whole(value: Any, name: str, minimum: int, maximum: int | None = None) -> int:
+    # bool is an int in Python (true would pass as 1), and int("8787") would pass while the string is kept.
+    ok = isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+    if not ok or (maximum is not None and value > maximum):
+        limit = f"from {minimum} to {maximum}" if maximum is not None else f"of at least {minimum}"
+        raise ConfigError(f"{name} must be a whole number {limit}, got {value!r}")
+    return value
+
+
 def _build(cls: type, values: dict, section: str) -> Any:
     allowed = {f.name: f for f in fields(cls)}
     unknown = set(values) - set(allowed)
@@ -93,8 +102,10 @@ def _build(cls: type, values: dict, section: str) -> Any:
         raise ConfigError(f"unknown keys in '{section}': {', '.join(sorted(unknown))}")
     kwargs = {}
     for k, v in values.items():
-        if k == "blocked_actions":
-            v = tuple(str(x) for x in (v or ()))
+        if k == "blocked_actions" and isinstance(v, list):
+            v = tuple(str(x) for x in v)  # YAML reads 403 as a number
+        elif k == "blocked_actions" and v is None:
+            v = ()
         kwargs[k] = v
     try:
         return cls(**kwargs)
@@ -136,6 +147,10 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     c = llm.concurrency
     if c != "auto" and (isinstance(c, bool) or not isinstance(c, int) or c < 1):
         raise ConfigError(f"llm.concurrency must be auto or a whole number of at least 1, got {c!r}")
+    t = llm.timeout_s
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t < float("inf"):
+        raise ConfigError(f"llm.timeout_s must be a number of seconds above 0, got {t!r}")
+    _whole(llm.top_logprobs, "llm.top_logprobs", 2)  # Yes and No must both fit
 
     if "mapping" in data:
         raise ConfigError("'mapping' was replaced by 'sources': remove 'mapping' and list each mapping file "
@@ -152,7 +167,7 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
         question_pack=rel("question_pack"),  # type: ignore[arg-type]
         block_exempt_cidrs_file=rel("block_exempt_cidrs_file", required=False),
         policy=_build(PolicyConfig, _section(data, "policy"), "policy"),
-        src_window_s=int(enrich.get("src_window_s", 300)),
+        src_window_s=_whole(enrich.get("src_window_s", 300), "enrich.src_window_s", 0),
         service=_service(_section(data, "service"), under_base),
         sources=sources,  # type: ignore[arg-type]
         outputs=outputs,
@@ -168,18 +183,12 @@ def _service(values: dict, under_base) -> ServiceConfig:
         raise ConfigError("service.batch_size was removed: the batch now follows llm.concurrency; delete it")
     values["db_path"] = under_base(values.get("db_path") or "siem-with-llm.db")
     svc: ServiceConfig = _build(ServiceConfig, values, "service")
-    try:
-        port = int(svc.port)
-        numbers = [int(svc.max_age_s), int(svc.max_queue), int(svc.max_body_bytes)]
-    except (TypeError, ValueError) as e:
-        raise ConfigError(f"invalid number in 'service': {e}") from e
-    if not 0 <= port < 65536:  # 0 lets the OS pick a free port
-        raise ConfigError(f"service.port out of range: {svc.port}")
-    if min(numbers) < 1:
-        raise ConfigError("service max_age_s, max_queue and max_body_bytes must be at least 1")
-    r = svc.retention_days
-    if isinstance(r, bool) or not isinstance(r, int) or r < 0:
-        raise ConfigError(f"service.retention_days must be a whole number of days (0 keeps everything), got {r!r}")
+    _whole(svc.port, "service.port", 0, 65535)  # 0 lets the OS pick a free port
+    for name in ("max_age_s", "max_queue", "max_body_bytes"):
+        _whole(getattr(svc, name), f"service.{name}", 1)
+    _whole(svc.retention_days, "service.retention_days (days; 0 keeps everything)", 0)
+    if not isinstance(svc.host, str) or not svc.host:
+        raise ConfigError(f"service.host must be an address, got {svc.host!r}")
     return svc
 
 
