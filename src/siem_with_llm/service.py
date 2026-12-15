@@ -65,7 +65,7 @@ def build_judge(cfg: Config, seed: int | None = None, env: MappingABC[str, str] 
     backend.discover_model_name()
     concurrency = resolve_concurrency(cfg.llm.concurrency, backend)
     return Judge(load_pack(cfg.question_pack), backend, build_enricher(cfg), cfg.policy,
-                 concurrency=concurrency, rng=random.Random(seed))
+                 concurrency=concurrency, rng=random.Random(seed), batch_questions=cfg.llm.batch_questions)
 
 
 def with_indexer_sources(outputs: Iterable[dict], mappings: dict[str, Mapping]) -> tuple[dict, ...]:

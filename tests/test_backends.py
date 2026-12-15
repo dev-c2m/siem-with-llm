@@ -165,3 +165,76 @@ def test_minus_infinity_logprob_is_probability_zero(llm_stub):
     llm_stub.set_handler(lambda req: (200, tl(("Yes", -0.1), ("No", float("-inf")))))
     r = OpenAICompatBackend(llm_stub.url).probe(MSGS)
     assert r.error is None and r.p_yes == 1.0
+
+
+def answers(*positions):
+    """A reply whose logprobs list one entry per generated token: (token, [(candidate, logprob), ...])."""
+    return json.dumps({"choices": [{"message": {"content": "".join(t for t, _ in positions)}, "logprobs": {
+        "content": [{"token": t, "top_logprobs": [{"token": c, "logprob": lp} for c, lp in top]}
+                    for t, top in positions]}}]}).encode()
+
+
+def test_probe_many_reads_each_answer_position(llm_stub):
+    llm_stub.set_handler(lambda req: (200, answers(
+        ("Yes", [("Yes", -0.1), ("No", -2.4)]), (" No", [(" No", -0.2), (" Yes", -1.8)]),
+        (" No", [(" No", -0.05), (" Yes", -3.0)]))))
+    rs = OpenAICompatBackend(llm_stub.url).probe_many(MSGS, 3)
+    assert [r.error for r in rs] == [None, None, None]
+    assert abs(rs[0].p_yes - math.exp(-0.1) / (math.exp(-0.1) + math.exp(-2.4))) < 1e-9
+    assert abs(rs[1].p_yes - math.exp(-1.8) / (math.exp(-1.8) + math.exp(-0.2))) < 1e-9
+    assert abs(rs[2].coverage - (math.exp(-0.05) + math.exp(-3.0))) < 1e-9
+    req = llm_stub.requests[0]
+    assert req["max_tokens"] == 8 and req["temperature"] == 0 and req["logprobs"] is True
+    assert req["messages"] == MSGS
+
+
+def test_probe_many_skips_other_tokens_and_leaves_missing_answers_unanswered(llm_stub):
+    llm_stub.set_handler(lambda req: (200, answers(
+        ("Sure", [("Sure", -0.1)]), (" Yes", [(" Yes", -0.1), (" No", -3.0)]), (",", [(",", -0.01)]),
+        (" No,", [(" No,", -0.3), (" Yes", -1.5)]))))
+    rs = OpenAICompatBackend(llm_stub.url).probe_many(MSGS, 3)
+    assert rs[0].p_yes > 0.9 and rs[1].p_yes < 0.5 and rs[0].error is None and rs[1].error is None
+    assert rs[2].p_yes is None and "yes/no" in rs[2].error and rs[2].retryable is False
+
+
+def test_probe_many_stops_after_n_answers(llm_stub):
+    llm_stub.set_handler(lambda req: (200, answers(*[(" Yes", [(" Yes", -0.1), (" No", -2.0)])] * 5)))
+    assert len(OpenAICompatBackend(llm_stub.url).probe_many(MSGS, 2)) == 2
+
+
+def test_probe_many_without_token_field_uses_the_top_candidate(llm_stub):
+    body = json.dumps({"choices": [{"message": {"content": "Yes No"}, "logprobs": {"content": [
+        {"top_logprobs": [{"token": "Yes", "logprob": -0.1}, {"token": "No", "logprob": -2.4}]},
+        {"top_logprobs": [{"token": "No", "logprob": -0.1}, {"token": "Yes", "logprob": -2.4}]}]}}]}).encode()
+    llm_stub.set_handler(lambda req: (200, body))
+    rs = OpenAICompatBackend(llm_stub.url).probe_many(MSGS, 2)
+    assert rs[0].p_yes > 0.5 > rs[1].p_yes
+
+
+@pytest.mark.parametrize("status, retryable", [(500, True), (400, False)])
+def test_probe_many_failed_request_fails_every_answer(llm_stub, status, retryable):
+    llm_stub.set_handler(lambda req: (status, b"boom"))
+    rs = OpenAICompatBackend(llm_stub.url).probe_many(MSGS, 4)
+    assert len(rs) == 4 and all(r.p_yes is None and str(status) in r.error for r in rs)
+    assert all(r.retryable is retryable for r in rs)
+
+
+def test_probe_many_bad_logprob_fails_every_answer(llm_stub):
+    llm_stub.set_handler(lambda req: (200, answers(
+        ("Yes", [("Yes", -0.1), ("No", -2.4)]), (" No", [(" No", float("nan")), (" Yes", -1.8)]))))
+    rs = OpenAICompatBackend(llm_stub.url).probe_many(MSGS, 2)
+    assert all(r.p_yes is None and r.error.startswith("bad response") for r in rs)
+    llm_stub.set_handler(lambda req: (200, b"not json"))
+    assert all(r.error.startswith("bad response") for r in OpenAICompatBackend(llm_stub.url).probe_many(MSGS, 2))
+
+
+def test_fake_backend_probe_many():
+    assert [r.p_yes for r in FakeBackend(lambda m: [0.9, 0.1, 0.5]).probe_many(MSGS, 3)] == [0.9, 0.1, 0.5]
+    assert [r.p_yes for r in FakeBackend(lambda m: 0.7).probe_many(MSGS, 2)] == [0.7, 0.7]
+    short = FakeBackend(lambda m: [0.9]).probe_many(MSGS, 2)
+    assert short[0].p_yes == 0.9 and short[1].p_yes is None and "yes/no" in short[1].error
+
+    def refused(m):
+        raise ConnectionRefusedError("down")
+    rs = FakeBackend(refused).probe_many(MSGS, 2)
+    assert len(rs) == 2 and all(r.retryable and r.p_yes is None for r in rs)

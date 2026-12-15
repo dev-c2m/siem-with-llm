@@ -6,9 +6,12 @@ from siem_with_llm.cli import main
 ROOT = Path(__file__).parents[1]
 
 
-def write_cfg(tmp_path, url):
+def write_cfg(tmp_path, url, batch_questions=True):
     text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
     text = text.replace("http://127.0.0.1:8080", url)
+    if not batch_questions:
+        assert "  batch_questions: true " in text
+        text = text.replace("  batch_questions: true ", "  batch_questions: false ")
     for rel in ("question_packs/web.yaml", "mappings/generic.yaml", "config/block-exempt.example.txt"):
         text = text.replace(rel, str(ROOT / rel).replace("\\", "/"))
     p = tmp_path / "cfg.yaml"
@@ -155,7 +158,7 @@ GENERIC_ALERT = {"id": "m1", "rule_id": "31103", "level": 7, "src_ip": "203.0.11
 
 
 def test_mapping_test_shows_fields_and_prompts(tmp_path, capsys):
-    cfg = write_cfg(tmp_path, "http://127.0.0.1:9")
+    cfg = write_cfg(tmp_path, "http://127.0.0.1:9", batch_questions=False)
     assert main(["mapping", "test", "--config", str(cfg), str(_alert_file(tmp_path, GENERIC_ALERT))]) == 0
     out = capsys.readouterr().out
     lines = out.splitlines()
@@ -172,10 +175,21 @@ def test_mapping_test_shows_fields_and_prompts(tmp_path, capsys):
     assert "\n\nQuestion: " in blocks["user, question attack"]
 
 
+def test_mapping_test_shows_one_prompt_when_questions_are_batched(tmp_path, capsys):
+    cfg = write_cfg(tmp_path, "http://127.0.0.1:9")
+    assert main(["mapping", "test", "--config", str(cfg), str(_alert_file(tmp_path, GENERIC_ALERT))]) == 0
+    blocks = _sections(capsys.readouterr().out)
+    assert list(blocks) == ["system", "user, all questions"]
+    user = blocks["user, all questions"]
+    assert user.startswith("<alert>\nrule=31103 level=7")
+    assert "\n1. attack: " in user and "\n4. benign: " in user
+    assert user.endswith("in the order above (attack, success, failed, benign), nothing else.")
+
+
 def test_mapping_test_prompts_match_what_the_judge_sends(tmp_path, llm_stub, capsys):
     from siem_with_llm.questions import load_pack
 
-    cfg = write_cfg(tmp_path, llm_stub.url)
+    cfg = write_cfg(tmp_path, llm_stub.url, batch_questions=False)
     alerts = _alert_file(tmp_path, GENERIC_ALERT)
     assert main(["mapping", "test", "--config", str(cfg), str(alerts)]) == 0
     blocks = _sections(capsys.readouterr().out)
@@ -190,13 +204,27 @@ def test_mapping_test_prompts_match_what_the_judge_sends(tmp_path, llm_stub, cap
         assert messages[1] == {"role": "user", "content": blocks[f"user, question {key}"]}
 
 
+def test_mapping_test_batched_prompt_matches_what_the_judge_sends(tmp_path, llm_stub, capsys):
+    cfg = write_cfg(tmp_path, llm_stub.url)
+    alerts = _alert_file(tmp_path, GENERIC_ALERT)
+    assert main(["mapping", "test", "--config", str(cfg), str(alerts)]) == 0
+    blocks = _sections(capsys.readouterr().out)
+    assert main(["judge", "--config", str(cfg), "--input", str(alerts)]) == 0
+    assert len(llm_stub.requests) == 1
+    assert llm_stub.requests[0]["messages"] == [{"role": "system", "content": blocks["system"]},
+                                                {"role": "user", "content": blocks["user, all questions"]}]
+
+
 def test_mapping_test_blocked_alert_skips_failed(tmp_path, capsys):
     cfg = write_cfg(tmp_path, "http://127.0.0.1:9")
     alert = dict(GENERIC_ALERT, device_action="deny")
     assert main(["mapping", "test", "--config", str(cfg), str(_alert_file(tmp_path, alert))]) == 0
     out = capsys.readouterr().out
     assert "  blocked         yes (device_action deny is in policy.blocked_actions); not asked: failed" in out
-    assert "user, question failed" not in _sections(out)
+    assert "failed" not in _sections(out)["user, all questions"]
+    cfg = write_cfg(tmp_path, "http://127.0.0.1:9", batch_questions=False)
+    assert main(["mapping", "test", "--config", str(cfg), str(_alert_file(tmp_path, alert))]) == 0
+    assert "user, question failed" not in _sections(capsys.readouterr().out)
 
 
 def test_mapping_test_wazuh_fixture_with_mapping_flag(tmp_path, capsys):

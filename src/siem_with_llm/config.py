@@ -34,6 +34,7 @@ class LLMConfig:
     timeout_s: float = 30.0
     concurrency: int | str = "auto"  # "auto": ask the LLM server for its slot count
     top_logprobs: int = 20
+    batch_questions: bool = True  # all questions of an alert in one request (about 2x faster); False: one each
 
     def api_key(self, env: Mapping[str, str] | None = None) -> str | None:
         env = os.environ if env is None else env
@@ -151,6 +152,8 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t < float("inf"):
         raise ConfigError(f"llm.timeout_s must be a number of seconds above 0, got {t!r}")
     _whole(llm.top_logprobs, "llm.top_logprobs", 2)  # Yes and No must both fit
+    if not isinstance(llm.batch_questions, bool):
+        raise ConfigError(f"llm.batch_questions must be true or false, got {llm.batch_questions!r}")
 
     if "mapping" in data:
         raise ConfigError("'mapping' was replaced by 'sources': remove 'mapping' and list each mapping file "

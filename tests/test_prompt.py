@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from siem_with_llm.models import Alert, Enrichment
-from siem_with_llm.prompt import build_messages, render_alert
+from siem_with_llm.prompt import build_batched_messages, build_messages, render_alert
 from siem_with_llm.questions import PackError, load_pack
 
 WEB = Path(__file__).parents[1] / "question_packs" / "web.yaml"
@@ -127,3 +127,22 @@ def test_log_field_is_rendered_untrusted():
     text = render_alert(mk(log="GET /x HTTP/1.1 403", untrusted_fields=("url", "log")), ENR)
     assert 'log="GET /x HTTP/1.1 403"' in text.split("<untrusted_attacker_controlled>")[1]
     assert "GET /x HTTP" not in render_alert(mk(log="GET /x HTTP/1.1 403"), ENR)
+
+
+def test_batched_messages_ask_every_question_in_order():
+    pack = load_pack(WEB)
+    text = render_alert(mk(), ENR)
+    system, user = build_batched_messages(pack, text, pack.questions)
+    assert system == {"role": "system", "content": pack.system_prompt}
+    assert user["role"] == "user" and user["content"].startswith(text + "\n\nQuestions:\n1. attack: ")
+    body = user["content"]
+    positions = [body.index(f"{i}. {q.key}: {q.text}") for i, q in enumerate(pack.questions, 1)]
+    assert positions == sorted(positions)
+    assert body.endswith("Answer with 4 words separated by spaces, one Yes or No per question "
+                         "in the order above (attack, success, failed, benign), nothing else.")
+
+
+def test_batched_messages_with_one_question():
+    pack = load_pack(WEB)
+    _, user = build_batched_messages(pack, "x", pack.questions[:1])
+    assert user["content"].endswith("\n\nAnswer with one word, Yes or No, nothing else.")
