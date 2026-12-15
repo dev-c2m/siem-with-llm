@@ -1,0 +1,10 @@
+# Send only what the image needs; everything else (local files, data, databases, .git) stays out.
+*
+!pyproject.toml
+!README.md
+!src/
+!question_packs/
+!mappings/
+!deploy/docker/config.yaml
+**/__pycache__
+**/*.egg-info
