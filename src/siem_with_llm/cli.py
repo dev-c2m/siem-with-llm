@@ -35,7 +35,7 @@ from .mapping import MAPPABLE_FIELDS, Mapping, MappingError, load_mapping, norma
 from .models import LABELS, MODES, Alert, Judgment
 from .modes import AUDIT_ACTIONS, RuleModes
 from .policy import is_blocked
-from .prompt import build_messages
+from .prompt import build_batched_messages, build_messages
 from .questions import PackError, QuestionPack, load_pack
 from .service import Service, build_enricher, build_judge, feedback_targets_for, open_store
 from .store import SchemaError
@@ -346,6 +346,14 @@ def _print_plan(n: int, line: int, mapping_file: Path, mapping: Mapping, plan: P
         print(f"  {'blocked':<15} yes (device_action {a.device_action} is in policy.blocked_actions){skipped}")
     else:
         print(f"  {'blocked':<15} no")
+    if cfg.llm.batch_questions:
+        print(f"Prompt (question pack {pack.name} v{pack.version}), exactly as sent; all questions in one request")
+        system, user = build_batched_messages(pack, plan.text, plan.questions)
+        print("=== system ===")
+        print(system["content"])
+        print("=== user, all questions ===")
+        print(user["content"])
+        return
     print(f"Prompts (question pack {pack.name} v{pack.version}), exactly as sent; every question has the same "
           "system message")
     for i, q in enumerate(plan.questions):

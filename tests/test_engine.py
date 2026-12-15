@@ -202,3 +202,95 @@ def test_plan_prompts_skips_failed_for_blocked_alerts():
     assert plans[1].skipped == () and [q.key for q in plans[1].questions] == [q.key for q in PACK.questions]
     assert plans[1].enrichment.src_alert_count == 2
     assert plans[0].text == render_alert(blocked, plans[0].enrichment)
+
+
+def batched(a, s, b, f=0.99):
+    """Fake LLM answers for questions asked together: one P(Yes) per question, in the order of the prompt."""
+    answers = {"attack": a, "success": s, "benign": b, "failed": f}
+
+    def answer(msgs):
+        return [answers[k] for k in re.findall(r"^\d+\. (\w+): ", msgs[-1]["content"], re.M)]
+    return answer
+
+
+def test_batched_questions_send_one_request_per_alert_with_the_same_verdicts():
+    calls = []
+    answer = batched(0.99, 0.0, 0.0)
+
+    def record(msgs):
+        calls.append(msgs)
+        return answer(msgs)
+
+    one = Judge(PACK, FakeBackend(record), Enricher([]), PolicyConfig(), batch_questions=True).judge(alerts(3))
+    each = Judge(PACK, FakeBackend(by_question(0.99, 0.0, 0.0)), Enricher([]), PolicyConfig()).judge(alerts(3))
+    assert len(calls) == 3
+    assert [x.decision for x in one] == [x.decision for x in each]
+    assert {k: r.p_yes for k, r in one[0].probes.items()} == {"attack": 0.99, "success": 0.0, "failed": 0.99,
+                                                              "benign": 0.0}
+    assert all(x.latency_ms >= 0 for x in one)
+
+
+def test_batched_questions_leave_out_skipped_questions():
+    asked = []
+    answer = batched(0.99, 0.0, 0.0)
+
+    def record(msgs):
+        asked.append(msgs[-1]["content"])
+        return answer(msgs)
+
+    blocked = normalize({"id": "b", "rule_id": "31103", "src_ip": "203.0.113.5", "device_action": "deny"}, MAP)
+    out = Judge(PACK, FakeBackend(record), Enricher([]), PolicyConfig(), batch_questions=True).judge([blocked])
+    assert len(asked) == 1 and "failed:" not in asked[0] and "(attack, success, benign)" in asked[0]
+    assert set(out[0].probes) == {"attack", "success", "benign"} and out[0].decision.verdict == "tp_failed"
+
+
+def test_batched_questions_with_a_missing_answer_are_uncertain():
+    out = Judge(PACK, FakeBackend(lambda m: [0.99]), Enricher([]), PolicyConfig(),
+                batch_questions=True).judge(alerts(1))
+    assert out[0].probes["attack"].p_yes == 0.99 and out[0].probes["success"].p_yes is None
+    assert out[0].decision.verdict == "uncertain"
+
+
+def test_batched_backend_that_raises_or_breaks_its_contract_does_not_crash():
+    class Broken:
+        model_name = "broken"
+
+        def __init__(self, result):
+            self.result = result
+
+        def probe_many(self, messages, n):
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+
+    out = Judge(PACK, Broken(RuntimeError("bug in backend")), Enricher([]), PolicyConfig(),
+                batch_questions=True).judge(alerts(2))
+    assert [x.decision.verdict for x in out] == ["uncertain", "uncertain"]
+    assert all("bug in backend" in r.error for r in out[0].probes.values())
+    out = Judge(PACK, Broken([]), Enricher([]), PolicyConfig(), batch_questions=True).judge(alerts(1))
+    assert out[0].decision.verdict == "uncertain" and "expected 4 answers, got 0" in out[0].probes["attack"].error
+
+
+def test_batched_questions_respect_the_concurrency_limit():
+    active, peak, lock = 0, 0, threading.Lock()
+
+    def slow(msgs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return 0.5
+
+    Judge(PACK, FakeBackend(slow), Enricher([]), PolicyConfig(), concurrency=2, batch_questions=True).judge(alerts(5))
+    assert peak == 2
+
+
+def test_batching_questions_changes_the_digest_but_not_batching_keeps_it():
+    def judge(**kw):
+        return Judge(PACK, FakeBackend(by_question(0.9, 0.0, 0.0)), Enricher([]), PolicyConfig(), **kw)
+
+    assert judge(batch_questions=False).config_digest == judge().config_digest
+    assert judge(batch_questions=True).config_digest != judge().config_digest

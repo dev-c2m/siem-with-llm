@@ -9,6 +9,7 @@ llm:
   timeout_s: 30
   concurrency: auto                  # requests sent at once: auto asks the server (llama.cpp /props), or a number
   top_logprobs: 20
+  batch_questions: true              # ask all questions of an alert in one request (about 2x faster); false: one request per question
 
 question_pack: question_packs/web.yaml
 block_exempt_cidrs_file: config/block-exempt.example.txt   # IPs excluded from blocking; leave empty if none

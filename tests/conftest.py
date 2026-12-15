@@ -9,8 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-DEFAULT_BODY = json.dumps({"choices": [{"message": {"content": "Yes"}, "logprobs": {"content": [
-    {"top_logprobs": [{"token": "Yes", "logprob": -0.1}, {"token": "No", "logprob": -2.4}]}]}}]}).encode()
+# "Yes" at 8 answer positions: a single question reads the first, questions asked together read one each.
+DEFAULT_BODY = json.dumps({"choices": [{"message": {"content": " ".join(["Yes"] * 8)}, "logprobs": {"content": [
+    {"token": "Yes" if i == 0 else " Yes",
+     "top_logprobs": [{"token": "Yes", "logprob": -0.1}, {"token": "No", "logprob": -2.4}]}
+    for i in range(8)]}}]}).encode()
 
 
 class LLMStub:

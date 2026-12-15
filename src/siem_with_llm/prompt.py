@@ -4,7 +4,7 @@ SIEM-produced values (rule, level, ...) go in the <alert> block. Values an attac
 User-Agent, ...) go only in the <untrusted_attacker_controlled> block, JSON-escaped and with `</`
 neutralized, so a newline or closing tag cannot break out of the block.
 
-The block is kept short because every question re-reads the whole prompt: missing values are left
+The block is kept short because judging time grows with the prompt's length: missing values are left
 out, and a raw log keeps only what the other fields do not already show.
 """
 
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 
 from .models import Alert, Enrichment
 from .questions import Question, QuestionPack
@@ -125,6 +126,24 @@ def render_alert(alert: Alert, enr: Enrichment) -> str:
         lines.append(f"{name}={_untrusted(value)}")
     lines.append(f"</{UNTRUSTED_TAG}>")
     return "\n".join(lines)
+
+
+def build_batched_messages(pack: QuestionPack, alert_text: str, questions: Sequence[Question]) -> list[dict]:
+    """All questions about one alert in one request; the model answers with one Yes or No per question.
+
+    The pack's system prompt is used as is: measured the same as rewording it for several questions.
+    """
+    lines = "\n".join(f"{i}. {q.key}: {q.text}" for i, q in enumerate(questions, 1))
+    n = len(questions)
+    if n == 1:
+        answer = "Answer with one word, Yes or No, nothing else."
+    else:
+        answer = (f"Answer with {n} words separated by spaces, one Yes or No per question in the order above "
+                  f"({', '.join(q.key for q in questions)}), nothing else.")
+    return [
+        {"role": "system", "content": pack.system_prompt},
+        {"role": "user", "content": f"{alert_text}\n\nQuestions:\n{lines}\n\n{answer}"},
+    ]
 
 
 def build_messages(pack: QuestionPack, alert_text: str, question: Question) -> list[dict]:

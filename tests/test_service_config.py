@@ -146,6 +146,8 @@ def test_policy_threshold_that_is_not_a_number_is_rejected(tmp_path, value):
     ("llm: {base_url: 'http://127.0.0.1:8080', timeout_s: 0}\n", "llm.timeout_s"),
     ("llm: {base_url: 'http://127.0.0.1:8080', timeout_s: .inf}\n", "llm.timeout_s"),
     ("llm: {base_url: 'http://127.0.0.1:8080', top_logprobs: 1}\n", "llm.top_logprobs"),
+    ("llm: {base_url: 'http://127.0.0.1:8080', batch_questions: 'yes'}\n", "llm.batch_questions"),
+    ("llm: {base_url: 'http://127.0.0.1:8080', batch_questions: 1}\n", "llm.batch_questions"),
 ])
 def test_setting_of_the_wrong_type_is_rejected(tmp_path, extra, match):
     with pytest.raises(ConfigError, match=match):
@@ -235,3 +237,19 @@ def test_retention_days_default_and_value(tmp_path):
 def test_retention_days_must_be_whole_and_not_negative(tmp_path, value):
     with pytest.raises(ConfigError, match="retention_days"):
         _load(tmp_path, f"service: {{retention_days: {value}}}\n")
+
+
+def test_questions_are_batched_unless_turned_off(tmp_path):
+    assert _load(tmp_path, "").llm.batch_questions is True
+    assert _load(tmp_path, "llm: {base_url: 'http://127.0.0.1:8080', batch_questions: false}\n").llm.batch_questions \
+        is False
+
+
+def test_build_judge_follows_batch_questions(tmp_path):
+    from siem_with_llm.service import build_judge
+
+    (tmp_path / "q.yaml").write_text((ROOT / "question_packs" / "web.yaml").read_text(encoding="utf-8"),
+                                     encoding="utf-8")
+    off = _load(tmp_path, "llm: {base_url: 'http://127.0.0.1:9', batch_questions: false, concurrency: 1}\n")
+    on = _load(tmp_path, "llm: {base_url: 'http://127.0.0.1:9', concurrency: 1}\n")
+    assert build_judge(off).batch_questions is False and build_judge(on).batch_questions is True
