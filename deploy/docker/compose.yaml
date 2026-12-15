@@ -1,0 +1,30 @@
+# Runs the siem-with-llm service. The LLM server is yours: set SIEM_WITH_LLM_URL to its address.
+# From the repository root:
+#   SIEM_WITH_LLM_URL=http://host.docker.internal:8080 SIEM_WITH_LLM_INGEST_KEY=<key> \
+#     docker compose -f deploy/docker/compose.yaml up -d --build
+services:
+  siem-with-llm:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: siem-with-llm:local
+    ports:
+      - "127.0.0.1:8787:8787"   # only this machine; change the address to receive alerts from elsewhere
+    environment:
+      SIEM_WITH_LLM_URL: ${SIEM_WITH_LLM_URL:?set SIEM_WITH_LLM_URL to your LLM server}
+      SIEM_WITH_LLM_INGEST_KEY: ${SIEM_WITH_LLM_INGEST_KEY:?set SIEM_WITH_LLM_INGEST_KEY to an ingest API key}
+      SIEM_WITH_LLM_API_KEY: ${SIEM_WITH_LLM_API_KEY:-}
+      SIEM_WITH_LLM_INDEXER_PASSWORD: ${SIEM_WITH_LLM_INDEXER_PASSWORD:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # an LLM server on this machine, also on Linux
+    volumes:
+      - siem-data:/data
+      # - ./my-config.yaml:/app/config.yaml:ro   # your own config
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+volumes:
+  siem-data:

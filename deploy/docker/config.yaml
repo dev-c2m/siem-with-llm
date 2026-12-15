@@ -1,0 +1,25 @@
+# Config used inside the container (/app/config.yaml). Relative paths are relative to /app.
+# To use your own, mount it over /app/config.yaml. The full list of settings is in config.example.yaml.
+# Secrets come from environment variables: SIEM_WITH_LLM_URL (the LLM server), SIEM_WITH_LLM_INGEST_KEY,
+# and, if your server needs them, SIEM_WITH_LLM_API_KEY and SIEM_WITH_LLM_INDEXER_PASSWORD.
+
+llm:
+  base_url: http://host.docker.internal:8080   # SIEM_WITH_LLM_URL overrides this
+  api_key_env: SIEM_WITH_LLM_API_KEY
+  concurrency: auto
+
+question_pack: question_packs/web.yaml
+
+service:
+  host: 0.0.0.0            # reachable through the published port, so the ingest API key is required
+  port: 8787
+  api_key_env: SIEM_WITH_LLM_INGEST_KEY
+  db_path: /data/siem-with-llm.db
+
+sources:
+  generic: mappings/generic.yaml
+  wazuh: mappings/wazuh.yaml
+
+outputs:
+  - type: jsonl
+    path: /data/judgments.jsonl
