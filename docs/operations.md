@@ -27,7 +27,7 @@ siem-with-llm modes history --config config.yaml           # mode change log (ne
 
 To raise a rule to auto_close, it must pass every `promotion` bar in the config ([configuration](configuration.md#promotion)). With the defaults: 500 labeled judgments, 30 labeled `fp` judgments, `fp` precision 0.99 (lower 95% bound), 0 missed true positives. To raise a rule that has not passed, use `--force --reason "<reason>"`. Rules in `pinned_observe` are not raised even with `--force`. Every change is recorded in the audit log with who (`--actor`, default the current OS user) and why.
 
-**Note:** Wazuh web alerts rarely get `fp` ([limitations](../README.md#known-limitations)), so the promotion bar is hard to reach. The default bar is strict on purpose.
+**Note:** Wazuh web alerts rarely get `fp` ([caveats](../README.md#caveats)), so the promotion bar is hard to reach. The default bar is strict on purpose.
 
 ### Automatic demotion
 

@@ -42,6 +42,6 @@ First public release.
 - Datasets: `synthetic-web`, `injection-web`, `injection-wazuh`, `wazuh-lab`
 - Documentation in English and Korean
 
-### Known limitations
+### Caveats
 
-See [known limitations](README.md#known-limitations) and [security](SECURITY.md#known-limitations).
+See [caveats](README.md#caveats) and the [known limitations](SECURITY.md#known-limitations) in the security policy.
