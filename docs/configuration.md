@@ -171,7 +171,7 @@ Adds the verdict to the Wazuh alert document as an `ai` object. See [Wazuh](wazu
 |---|---|---|
 | `url` | (required) | Indexer address |
 | `username` | (required) | Indexer user that writes the verdicts |
-| `password_env` | (required) | Name of the environment variable holding the password. A `password` in the config file makes the service refuse to start |
+| `password_env` | `SIEM_WITH_LLM_INDEXER_PASSWORD` | Name of the environment variable holding the password. A `password` in the config file makes the service refuse to start |
 | `ca_cert` | | The indexer's CA certificate file |
 | `verify_hostname` | `true` | `false` only when the certificate lacks this host name (the certificate chain is still checked) |
 | `write_to_alert` | `true` | With `false`, alerts are left alone and verdicts go to `judgment_index` instead |
