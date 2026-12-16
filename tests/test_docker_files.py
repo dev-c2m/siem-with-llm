@@ -20,7 +20,7 @@ def test_dockerignore_sends_only_what_the_image_needs():
     lines = _dockerignore()
     assert lines[0] == "*"  # everything is left out unless named below
     allowed = {x[1:] for x in lines if x.startswith("!")}
-    assert allowed == {"pyproject.toml", "README.md", "src/", "question_packs/", "mappings/",
+    assert allowed == {"pyproject.toml", "README.md", "LICENSE", "src/", "question_packs/", "mappings/",
                        "deploy/docker/config.yaml"}
 
 
