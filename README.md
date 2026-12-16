@@ -89,7 +89,9 @@ To run it with Docker, see [installation](docs/install.md#docker).
 | [Operations](docs/operations.md) | Modes and auto-close, feedback, metrics, retention, backup, upgrades |
 | [Benchmarks](docs/benchmarks.md) | Accuracy and throughput results, how to measure |
 | [Security](SECURITY.md) | Reporting vulnerabilities, what the service connects to, prompt injection |
+| [Contributing](CONTRIBUTING.md) | Development setup, what not to post, adding results, mappings and question packs |
+| [Changelog](CHANGELOG.md) | What changed in each version |
 
 ## License
 
-Apache License 2.0
+Apache License 2.0. See [LICENSE](LICENSE).

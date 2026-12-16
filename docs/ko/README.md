@@ -89,7 +89,9 @@ Docker로 실행하려면 [설치](install.md#docker)를 보세요.
 | [운영](operations.md) | 모드와 자동 종결, 피드백, 지표, 보관, 백업, 업그레이드 |
 | [측정 기록](benchmarks.md) | 정확도·처리량 측정 결과와 측정 방법 |
 | [보안](security.md) | 취약점 신고, 서비스가 연결하는 곳, 프롬프트 주입 |
+| [기여하기](contributing.md) | 개발 환경, 올리면 안 되는 것, 측정 결과·매핑·질문팩 추가 |
+| [변경 기록](../../CHANGELOG.md) | 버전마다 바뀐 것 (영어) |
 
 ## 라이선스
 
-Apache License 2.0
+Apache License 2.0. [LICENSE](../../LICENSE) 파일을 보세요.

@@ -12,9 +12,10 @@ ROOT = Path(__file__).parents[1]
 KO = ROOT / "docs" / "ko"
 # English page -> its Korean twin
 PAIRS = {ROOT / "README.md": KO / "README.md", ROOT / "SECURITY.md": KO / "security.md",
-         ROOT / "datasets" / "README.md": KO / "datasets.md",
+         ROOT / "CONTRIBUTING.md": KO / "contributing.md", ROOT / "datasets" / "README.md": KO / "datasets.md",
          **{p: KO / p.name for p in sorted((ROOT / "docs").glob("*.md"))}}
-DOCS = [*PAIRS, *PAIRS.values()]
+ENGLISH_ONLY = [ROOT / "CHANGELOG.md"]
+DOCS = [*PAIRS, *PAIRS.values(), *ENGLISH_ONLY]
 FENCE = re.compile(r"^```.*?^```", re.M | re.S)
 
 
@@ -66,7 +67,7 @@ def test_readme_states_the_disclaimer():
     assert "does not guarantee the accuracy of its verdicts" in _text(ROOT / "README.md")
 
 
-@pytest.mark.parametrize("doc", PAIRS, ids=lambda d: str(d.relative_to(ROOT)))
+@pytest.mark.parametrize("doc", [*PAIRS, *ENGLISH_ONLY], ids=lambda d: str(d.relative_to(ROOT)))
 def test_english_pages_are_english(doc):
     text = _text(doc).replace("[한국어](", "")
     assert not re.search(r"[가-힣]", text)
