@@ -171,7 +171,7 @@ RFC 5424 형식이고 메시지 본문은 위 JSON입니다. UDP에서 `host`가
 |---|---|---|
 | `url` | (필수) | indexer 주소 |
 | `username` | (필수) | 판정을 쓸 indexer 사용자 |
-| `password_env` | (필수) | 비밀번호를 담은 환경변수 이름. 설정 파일에 `password`를 쓰면 시작을 거부합니다 |
+| `password_env` | `SIEM_WITH_LLM_INDEXER_PASSWORD` | 비밀번호를 담은 환경변수 이름. 설정 파일에 `password`를 쓰면 시작을 거부합니다 |
 | `ca_cert` | | indexer의 CA 인증서 파일 |
 | `verify_hostname` | `true` | 인증서에 이 호스트 이름이 없을 때만 `false`(인증서 체인은 계속 검사) |
 | `write_to_alert` | `true` | `false`면 알림을 건드리지 않고 `judgment_index`에 따로 씁니다 |
