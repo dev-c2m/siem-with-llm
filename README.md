@@ -68,7 +68,7 @@ To run it with Docker, see [installation](docs/install.md#docker).
 - **Other SIEMs:** anything that can HTTP POST alerts as JSON, connected with a mapping file ([other SIEMs](docs/generic.md))
 - **Question packs:** one for web attack alerts (`question_packs/web.yaml`)
 
-## Known limitations
+## Caveats
 
 - **Normal requests that look like attacks are rarely judged `fp`.** A normal request with `union select` in a search term, for example, goes to "failed attack" or to a person. So auto-close is rare
 - **`fp` comes only from alerts with a 4xx response that no device blocked.** For a source that sends no status code, `fp` and auto-close never happen
