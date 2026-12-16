@@ -253,3 +253,36 @@ def test_build_judge_follows_batch_questions(tmp_path):
     off = _load(tmp_path, "llm: {base_url: 'http://127.0.0.1:9', batch_questions: false, concurrency: 1}\n")
     on = _load(tmp_path, "llm: {base_url: 'http://127.0.0.1:9', concurrency: 1}\n")
     assert build_judge(off).batch_questions is False and build_judge(on).batch_questions is True
+
+
+MINIMAL = "llm: {base_url: 'http://127.0.0.1:8080'}\nquestion_pack: q.yaml\nsources: {generic: m.yaml}\n"
+
+
+@pytest.mark.parametrize("extra, match", [
+    ("polcy: {t_attack: 0.9}\n", r"unknown keys in the config file: polcy \(expected: .*policy"),
+    ("enrich: {src_window: 60}\n", r"unknown keys in 'enrich': src_window"),
+    ("outputs: [{type: jsonl, path: o.jsonl, sources: [generic]}]\n", r"outputs\[0\]: unknown keys for jsonl: sources"),
+    ("outputs: [{type: syslog, host: 192.0.2.50, proto: tcp}]\n", r"outputs\[0\]: unknown keys for syslog: proto"),
+])
+def test_misspelled_keys_are_rejected(tmp_path, extra, match):
+    # A misspelled section used to be ignored, so its settings silently fell back to the defaults.
+    p = tmp_path / "c.yaml"
+    p.write_text(MINIMAL + extra, encoding="utf-8")
+    with pytest.raises(ConfigError, match=match):
+        load_config(p, env={})
+
+
+def test_every_top_level_key_is_accepted(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text(MINIMAL + "block_exempt_cidrs_file: b.txt\nenrich: {src_window_s: 60}\npolicy: {}\nservice: {}\n"
+                 "outputs: [{type: jsonl, path: o.jsonl}, {type: syslog, host: 192.0.2.50, port: 514, protocol: tcp}]\n"
+                 "promotion: {}\npinned_observe: []\nverdict_labels: {fp: FP}\n", encoding="utf-8")
+    cfg = load_config(p, env={})
+    assert cfg.src_window_s == 60 and len(cfg.outputs) == 2
+
+
+def test_old_mapping_key_still_gets_its_own_message(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text(MINIMAL + "mapping: m.yaml\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="replaced by 'sources'"):
+        load_config(p, env={})
