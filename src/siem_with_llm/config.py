@@ -20,6 +20,10 @@ from .policy import PolicyConfig
 
 URL_ENV = "SIEM_WITH_LLM_URL"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_TOP_KEYS = frozenset({"llm", "question_pack", "block_exempt_cidrs_file", "enrich", "policy", "service",
+                       "sources", "outputs", "promotion", "pinned_observe", "verdict_labels"})
+# wazuh_indexer keys are checked by _check_indexer, which also catches a password put in the file.
+_OUTPUT_KEYS = {"jsonl": frozenset({"type", "path"}), "syslog": frozenset({"type", "host", "port", "protocol"})}
 
 
 class ConfigError(ValueError):
@@ -123,6 +127,14 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
         raise ConfigError(f"cannot read config file {path}: {e}") from e
     if not isinstance(data, dict):
         raise ConfigError(f"invalid config file: {path}")
+    if "mapping" in data:
+        raise ConfigError("'mapping' was replaced by 'sources': remove 'mapping' and list each mapping file "
+                          "under sources, e.g. sources: {generic: <mapping file>}")
+    # A misspelled section would otherwise be ignored and its defaults used without a word.
+    unknown = sorted(set(map(str, data)) - _TOP_KEYS)
+    if unknown:
+        raise ConfigError(f"unknown keys in the config file: {', '.join(unknown)} "
+                          f"(expected: {', '.join(sorted(_TOP_KEYS))})")
     base = path.resolve().parent
 
     def under_base(v: Any) -> Path:
@@ -155,10 +167,10 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     if not isinstance(llm.batch_questions, bool):
         raise ConfigError(f"llm.batch_questions must be true or false, got {llm.batch_questions!r}")
 
-    if "mapping" in data:
-        raise ConfigError("'mapping' was replaced by 'sources': remove 'mapping' and list each mapping file "
-                          "under sources, e.g. sources: {generic: <mapping file>}")
     enrich = _section(data, "enrich")
+    unknown = sorted(map(str, set(enrich) - {"src_window_s"}))
+    if unknown:
+        raise ConfigError(f"unknown keys in 'enrich': {', '.join(unknown)}")
     sources = _sources(data, under_base)
     outputs = _outputs(data, under_base)
     for i, spec in enumerate(outputs):
@@ -221,6 +233,10 @@ def _outputs(data: dict, under_base) -> tuple[dict, ...]:
         if not isinstance(spec, dict) or spec.get("type") not in ("jsonl", "syslog", "wazuh_indexer"):
             raise ConfigError(f"outputs[{i}]: type must be jsonl, syslog or wazuh_indexer")
         spec = dict(spec)
+        allowed = _OUTPUT_KEYS.get(spec["type"])
+        if allowed is not None and set(spec) - allowed:
+            raise ConfigError(f"outputs[{i}]: unknown keys for {spec['type']}: "
+                              f"{', '.join(sorted(map(str, set(spec) - allowed)))}")
         if spec["type"] == "jsonl":
             if not spec.get("path"):
                 raise ConfigError(f"outputs[{i}]: jsonl needs a path")
